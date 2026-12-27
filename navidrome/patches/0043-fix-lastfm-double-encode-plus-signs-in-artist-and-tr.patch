@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Thu, 17 Sep 2026 07:29:56 -0400
+Subject: [PATCH 43/51] fix(lastfm): double-encode plus signs in artist and
+ track names (#6158)
+
+Last.fm decodes the artist and track params of artist.getInfo, artist.getSimilar, artist.getTopTracks and track.getSimilar twice, so a "+" in a name becomes a space. Names like "Florence + The Machine" resolved to a misspelled duplicate page whose bio is Last.fm's "incorrect tag" notice, and names like "+44" were not found at all. Encode "+" as %2B before the normal query encoding for those calls. album.getInfo decodes only once, so it keeps the plain encoding.
+
+(cherry picked from commit decac50f60133326a54f3f53e6b7e00340966ba2)
+---
+ adapters/lastfm/client.go      | 16 ++++++++----
+ adapters/lastfm/client_test.go | 47 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+), 5 deletions(-)
+
+diff --git a/adapters/lastfm/client.go b/adapters/lastfm/client.go
+index 726df136..0adedd6b 100644
+--- a/adapters/lastfm/client.go
++++ b/adapters/lastfm/client.go
+@@ -44,6 +44,12 @@ type client struct {
+ 	hc     httpDoer
+ }
+ 
++// escapePlus works around Last.fm decoding artist.* and track.* params twice, turning "+" into a space.
++// album.getInfo decodes only once, so it must not use this.
++func escapePlus(s string) string {
++	return strings.ReplaceAll(s, "+", "%2B")
++}
++
+ func (c *client) albumGetInfo(ctx context.Context, name string, artist string, mbid string, lang string) (*Album, error) {
+ 	params := url.Values{}
+ 	params.Add("method", "album.getInfo")
+@@ -61,7 +67,7 @@ func (c *client) albumGetInfo(ctx context.Context, name string, artist string, m
+ func (c *client) artistGetInfo(ctx context.Context, name string, lang string) (*Artist, error) {
+ 	params := url.Values{}
+ 	params.Add("method", "artist.getInfo")
+-	params.Add("artist", name)
++	params.Add("artist", escapePlus(name))
+ 	params.Add("lang", lang)
+ 	response, err := c.makeRequest(ctx, http.MethodGet, params, false)
+ 	if err != nil {
+@@ -73,7 +79,7 @@ func (c *client) artistGetInfo(ctx context.Context, name string, lang string) (*
+ func (c *client) artistGetSimilar(ctx context.Context, name string, limit int) (*SimilarArtists, error) {
+ 	params := url.Values{}
+ 	params.Add("method", "artist.getSimilar")
+-	params.Add("artist", name)
++	params.Add("artist", escapePlus(name))
+ 	params.Add("limit", strconv.Itoa(limit))
+ 	response, err := c.makeRequest(ctx, http.MethodGet, params, false)
+ 	if err != nil {
+@@ -85,7 +91,7 @@ func (c *client) artistGetSimilar(ctx context.Context, name string, limit int) (
+ func (c *client) artistGetTopTracks(ctx context.Context, name string, limit int) (*TopTracks, error) {
+ 	params := url.Values{}
+ 	params.Add("method", "artist.getTopTracks")
+-	params.Add("artist", name)
++	params.Add("artist", escapePlus(name))
+ 	params.Add("limit", strconv.Itoa(limit))
+ 	response, err := c.makeRequest(ctx, http.MethodGet, params, false)
+ 	if err != nil {
+@@ -97,8 +103,8 @@ func (c *client) artistGetTopTracks(ctx context.Context, name string, limit int)
+ func (c *client) trackGetSimilar(ctx context.Context, name, artist string, limit int) (*SimilarTracks, error) {
+ 	params := url.Values{}
+ 	params.Add("method", "track.getSimilar")
+-	params.Add("track", name)
+-	params.Add("artist", artist)
++	params.Add("track", escapePlus(name))
++	params.Add("artist", escapePlus(artist))
+ 	params.Add("limit", strconv.Itoa(limit))
+ 	response, err := c.makeRequest(ctx, http.MethodGet, params, false)
+ 	if err != nil {
+diff --git a/adapters/lastfm/client_test.go b/adapters/lastfm/client_test.go
+index 271ae141..f72c84b9 100644
+--- a/adapters/lastfm/client_test.go
++++ b/adapters/lastfm/client_test.go
+@@ -35,6 +35,15 @@ var _ = Describe("client", func() {
+ 			Expect(album.Name).To(Equal("Believe"))
+ 			Expect(httpClient.SavedRequest.URL.String()).To(Equal(apiBaseUrl + "?album=Believe&api_key=API_KEY&artist=U2&format=json&lang=pt&mbid=mbid-1234&method=album.getInfo"))
+ 		})
++
++		It("does not double-encode plus signs", func() {
++			f, _ := os.Open("tests/fixtures/lastfm.album.getinfo.json")
++			httpClient.Res = http.Response{Body: f, StatusCode: 200}
++
++			_, err := client.albumGetInfo(context.Background(), "Lungs", "Florence + the Machine", "", "en")
++			Expect(err).ToNot(HaveOccurred())
++			Expect(httpClient.SavedRequest.URL.Query().Get("artist")).To(Equal("Florence + the Machine"))
++		})
+ 	})
+ 
+ 	Describe("artistGetInfo", func() {
+@@ -48,6 +57,15 @@ var _ = Describe("client", func() {
+ 			Expect(httpClient.SavedRequest.URL.String()).To(Equal(apiBaseUrl + "?api_key=API_KEY&artist=U2&format=json&lang=pt&method=artist.getInfo"))
+ 		})
+ 
++		It("double-encodes plus signs in the artist name", func() {
++			f, _ := os.Open("tests/fixtures/lastfm.artist.getinfo.json")
++			httpClient.Res = http.Response{Body: f, StatusCode: 200}
++
++			_, err := client.artistGetInfo(context.Background(), "Florence + the Machine", "en")
++			Expect(err).ToNot(HaveOccurred())
++			Expect(httpClient.SavedRequest.URL.Query().Get("artist")).To(Equal("Florence %2B the Machine"))
++		})
++
+ 		It("fails if Last.fm returns an http status != 200", func() {
+ 			httpClient.Res = http.Response{
+ 				Body:       io.NopCloser(bytes.NewBufferString(`Internal Server Error`)),
+@@ -107,6 +125,15 @@ var _ = Describe("client", func() {
+ 			Expect(len(similar.Artists)).To(Equal(2))
+ 			Expect(httpClient.SavedRequest.URL.String()).To(Equal(apiBaseUrl + "?api_key=API_KEY&artist=U2&format=json&limit=2&method=artist.getSimilar"))
+ 		})
++
++		It("double-encodes plus signs in the artist name", func() {
++			f, _ := os.Open("tests/fixtures/lastfm.artist.getsimilar.json")
++			httpClient.Res = http.Response{Body: f, StatusCode: 200}
++
++			_, err := client.artistGetSimilar(context.Background(), "+44", 2)
++			Expect(err).ToNot(HaveOccurred())
++			Expect(httpClient.SavedRequest.URL.Query().Get("artist")).To(Equal("%2B44"))
++		})
+ 	})
+ 
+ 	Describe("artistGetTopTracks", func() {
+@@ -119,6 +146,15 @@ var _ = Describe("client", func() {
+ 			Expect(len(top.Track)).To(Equal(2))
+ 			Expect(httpClient.SavedRequest.URL.String()).To(Equal(apiBaseUrl + "?api_key=API_KEY&artist=U2&format=json&limit=2&method=artist.getTopTracks"))
+ 		})
++
++		It("double-encodes plus signs in the artist name", func() {
++			f, _ := os.Open("tests/fixtures/lastfm.artist.gettoptracks.json")
++			httpClient.Res = http.Response{Body: f, StatusCode: 200}
++
++			_, err := client.artistGetTopTracks(context.Background(), "C+C Music Factory", 2)
++			Expect(err).ToNot(HaveOccurred())
++			Expect(httpClient.SavedRequest.URL.Query().Get("artist")).To(Equal("C%2BC Music Factory"))
++		})
+ 	})
+ 
+ 	Describe("trackGetSimilar", func() {
+@@ -135,6 +171,17 @@ var _ = Describe("client", func() {
+ 			Expect(httpClient.SavedRequest.URL.String()).To(Equal(apiBaseUrl + "?api_key=API_KEY&artist=Depeche+Mode&format=json&limit=5&method=track.getSimilar&track=Just+Can%27t+Get+Enough"))
+ 		})
+ 
++		It("double-encodes plus signs in the track and artist names", func() {
++			f, _ := os.Open("tests/fixtures/lastfm.track.getsimilar.json")
++			httpClient.Res = http.Response{Body: f, StatusCode: 200}
++
++			_, err := client.trackGetSimilar(context.Background(), "1+1", "Queen + Paul Rodgers", 5)
++			Expect(err).ToNot(HaveOccurred())
++			query := httpClient.SavedRequest.URL.Query()
++			Expect(query.Get("track")).To(Equal("1%2B1"))
++			Expect(query.Get("artist")).To(Equal("Queen %2B Paul Rodgers"))
++		})
++
+ 		It("returns empty list when no similar tracks found", func() {
+ 			f, _ := os.Open("tests/fixtures/lastfm.track.getsimilar.unknown.json")
+ 			httpClient.Res = http.Response{Body: f, StatusCode: 200}

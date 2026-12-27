@@ -1,0 +1,959 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DSkywalk <560310+DSkywalk@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 19:12:06 +0100
+Subject: [PATCH 51/51] Turn the charts into fixed lists of finished periods
+
+The week goes from Saturday at 8:00 to Saturday at 8:00 and remembers the three before; new records get a push, and soundtracks and video games stay out. The month starts on day 1 and has everything. No chart has more than two songs of an album nor intros, and the stars of the users break the ties. A chart is saved when it's made and never changes, so that a game over it can't break. The list of charts also gives the first song of each one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ cmd/root.go                      |   7 +-
+ core/flmusic/charts.go           | 355 ++++++++++++++++++++++++-------
+ core/flmusic/flmusic.go          |  24 ++-
+ core/flmusic/flmusic_test.go     | 161 ++++++++++++--
+ server/nativeapi/flmusic.go      |  66 ++++--
+ server/nativeapi/flmusic_test.go |  19 ++
+ 6 files changed, 516 insertions(+), 116 deletions(-)
+
+diff --git a/cmd/root.go b/cmd/root.go
+index 3e60c7d7..44dd29be 100644
+--- a/cmd/root.go
++++ b/cmd/root.go
+@@ -292,8 +292,8 @@ func scheduleDBOptimizer(ctx context.Context) func() error {
+ 	}
+ }
+ 
+-// scheduleFLMusic works out the plays and the charts of the FL.music apps now and every night, and
+-// then saves a copy of their file if there are backups.
++// scheduleFLMusic works out the plays and the charts of the FL.music apps now, when their week
++// ends and every night, and then saves a copy of their file if there are backups.
+ func scheduleFLMusic(ctx context.Context) func() error {
+ 	return func() error {
+ 		service := flmusic.GetInstance()
+@@ -312,6 +312,9 @@ func scheduleFLMusic(ctx context.Context) func() error {
+ 				log.Error(ctx, "Error backing up the FL.music file", err)
+ 			}
+ 		})
++		if err == nil {
++			_, err = scheduler.GetInstance().Add(flmusic.WeekSchedule, update)
++		}
+ 		update()
+ 		return err
+ 	}
+diff --git a/core/flmusic/charts.go b/core/flmusic/charts.go
+index 2d6bfa2e..03a1d91f 100644
+--- a/core/flmusic/charts.go
++++ b/core/flmusic/charts.go
+@@ -5,17 +5,22 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"slices"
++	"strings"
+ 	"time"
+ )
+ 
+ const (
+ 	// chartSize is how many songs a chart has at most.
+ 	chartSize = 40
++	// maxPerAlbum is how many songs of the same album a chart can have.
++	maxPerAlbum = 2
+ 	// minPlays is what a song needs to enter a chart. Most of the songs of a week are played only
+ 	// once, so without it the chart would be filled with whole albums in any order.
+ 	minPlays = 2
+ 	// minGenreSongs is how many songs a genre needs to have its own chart.
+-	minGenreSongs = 10
++	minGenreSongs = 5
++	// minDuration leaves out the intros and the jingles, in seconds.
++	minDuration = 60
+ )
+ 
+ // Periods of the charts.
+@@ -24,8 +29,52 @@ const (
+ 	Month = "month"
+ )
+ 
+-// Chart is a list with the songs most listened to on the server during a finished period: first
+-// the ones listened to by more people, and then the ones played more times.
++// weekStartHour is when the weeks start, on Saturday.
++const weekStartHour = 8
++
++// weekWeights is how much the listens of a week and of the ones before it count in its chart, from
++// the newest. With only a week almost every song would be new each time, and nothing would go up or down.
++var weekWeights = []int{4, 3, 2, 1}
++
++// newAlbumTime is how long a song counts as new since it was added to the library.
++const newAlbumTime = 4 * 7 * 24 * time.Hour
++
++// Points of a song in the chart of a week, multiplied by one or the other if it's new.
++const (
++	usualFactor = 4
++	newFactor   = 5
++)
++
++// Genres that are more for the background than for listening, so the chart of the week leaves out
++// their songs unless they have some genre that isn't in backgroundGenres. In lower case.
++var (
++	leftOutGenres    = []string{"soundtrack", "video game"}
++	backgroundGenres = append([]string{"ambience", "chillout", "live", "classical"}, leftOutGenres...)
++)
++
++// genreChart is a genre with its own chart of the month.
++type genreChart struct {
++	name     string
++	includes func(genre string) bool // Whether the songs of a genre, in lower case, enter it.
++}
++
++// genreCharts are the charts by genre, in the order in which they are shown. Some take in others
++// that are close: alone they would have a handful of songs.
++var genreCharts = []genreChart{
++	{"Pop", func(genre string) bool { return genre == "pop" }},
++	{"Rock", func(genre string) bool {
++		return strings.HasSuffix(genre, "rock") || strings.HasSuffix(genre, "metal")
++	}},
++	{"Dance & DJ", func(genre string) bool { return genre == "dance & dj" || genre == "electronic" }},
++	{"Latin", func(genre string) bool { return genre == "latin" }},
++}
++
++// Chart is a list with the songs most listened to on the server during a finished period. Once it's
++// made it doesn't change.
++//
++// In a month go first the songs listened to by more people, and then the ones played more times. The
++// chart of a week also remembers the weeks before and helps the new albums. The ties are for the
++// songs with more stars.
+ type Chart struct {
+ 	Period string    `json:"period"`
+ 	Genre  string    `json:"genre"` // Empty for all of them. Only the months have charts by genre.
+@@ -41,16 +90,35 @@ type Place struct {
+ 	Previous int    `json:"previous"` // Position in the period before, 0 if it wasn't there.
+ 	Times    int    `json:"times"`    // Periods in the chart, with this one.
+ 	Plays    int    `json:"plays"`    // In this period.
++	New      bool   `json:"new"`      // Whether it went up for being new. Only in the weeks.
+ }
+ 
+ // played is how much a song was listened to during a period.
+ type played struct {
+-	songID           string
+ 	listeners, plays int
+ 	last             int64
+ }
+ 
+-// Charts returns the charts of the last week and the last month, without a fixed order.
++// songInfo is what the charts need to know about a song of the library.
++type songInfo struct {
++	albumID string
++	genres  []string
++	added   int64
++	stars   int // Of all the users together.
++}
++
++// contender is a song that can enter a chart.
++type contender struct {
++	songID string
++	info   songInfo
++	score  int
++	plays  int
++	last   int64
++	isNew  bool
++}
++
++// Charts returns the charts of the last finished week and month: the week, the month and then the
++// genres in the order of genreCharts.
+ func (s *Service) Charts() []Chart {
+ 	return s.numbers.Load().charts
+ }
+@@ -65,8 +133,8 @@ func (s *Service) Chart(period, genre string) *Chart {
+ 	return &charts[i]
+ }
+ 
+-// makeCharts makes the charts of the last finished week and month. It goes through all the periods
+-// since the first listen, to know since when each song is in them.
++// makeCharts makes the charts of the finished periods that don't have them yet, all since the first
++// listen the first time, and returns the ones of the last week and the last month.
+ func (s *Service) makeCharts(ctx context.Context, now time.Time) ([]Chart, error) {
+ 	var first *int64
+ 	if err := s.own.QueryRowContext(ctx, "SELECT min(time) FROM listens WHERE title <> ''").Scan(&first); err != nil {
+@@ -75,98 +143,225 @@ func (s *Service) makeCharts(ctx context.Context, now time.Time) ([]Chart, error
+ 	if first == nil {
+ 		return nil, nil
+ 	}
+-	genres, err := s.songGenres(ctx)
++	library, err := s.songsListened(ctx)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	var charts []Chart
+ 	for _, period := range []string{Week, Month} {
+-		last := map[string]Chart{} // By genre.
+-		times := map[string]map[string]int{}
+ 		from := periodStart(period, time.Unix(*first, 0).In(now.Location()))
++		var before time.Time
+ 		for to := nextPeriod(period, from); !to.After(now); from, to = to, nextPeriod(period, to) {
+-			songs, err := s.playedBetween(ctx, from, to)
+-			if err != nil {
++			if err := s.makePeriod(ctx, period, before, from, to, library); err != nil {
+ 				return nil, err
+ 			}
+-			current := map[string]Chart{}
+-			for genre, songs := range byGenre(period, songs, genres) {
+-				if times[genre] == nil {
+-					times[genre] = map[string]int{}
+-				}
+-				places := rank(songs, last[genre].Songs, times[genre])
+-				current[genre] = Chart{Period: period, Genre: genre, From: from, To: to, Songs: places}
+-			}
+-			last = current
++			before = from
+ 		}
+-		for _, chart := range last {
+-			charts = append(charts, chart)
++		last, err := s.readCharts(ctx, period, before, from)
++		if err != nil {
++			return nil, err
+ 		}
++		charts = append(charts, last...)
+ 	}
+ 	return charts, nil
+ }
+ 
+-// byGenre splits the songs of a period into the ones of each chart. The songs that aren't in the
+-// library any more are left out.
+-func byGenre(period string, songs []played, genres map[string][]string) map[string][]played {
+-	groups := map[string][]played{}
+-	for _, song := range songs {
+-		names, exists := genres[song.songID]
+-		if !exists {
++// makePeriod makes and saves the charts of a finished period, unless it already has them.
++//
++// before is the start of the period before.
++func (s *Service) makePeriod(ctx context.Context, period string, before, from, to time.Time, library map[string]songInfo) error {
++	var isMade bool
++	err := s.own.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM charts WHERE period = ? AND start = ?)",
++		period, from.Unix()).Scan(&isMade)
++	if err != nil || isMade {
++		return err
++	}
++	groups := map[string][]contender{}
++	if period == Week {
++		groups[""], err = s.weekContenders(ctx, from, to, library)
++	} else {
++		groups, err = s.monthContenders(ctx, from, to, library)
++	}
++	if err != nil {
++		return err
++	}
++	tx, err := s.own.BeginTx(ctx, nil)
++	if err != nil {
++		return err
++	}
++	defer func() { _ = tx.Rollback() }()
++	for genre, songs := range groups {
++		songs = rank(songs)
++		if genre != "" && len(songs) < minGenreSongs {
+ 			continue
+ 		}
+-		groups[""] = append(groups[""], song)
+-		if period == Month {
+-			for _, name := range names {
+-				groups[name] = append(groups[name], song)
++		for i, song := range songs {
++			_, err := tx.ExecContext(ctx, `
++				INSERT INTO charts (period, genre, start, position, song_id, previous, times, plays, new)
++				VALUES (?1, ?2, ?3, ?4, ?5,
++					coalesce((SELECT position FROM charts WHERE period = ?1 AND genre = ?2 AND song_id = ?5 AND start = ?6), 0),
++					(SELECT count(*) + 1 FROM charts WHERE period = ?1 AND genre = ?2 AND song_id = ?5 AND start < ?3),
++					?7, ?8)`,
++				period, genre, from.Unix(), i+1, song.songID, before.Unix(), song.plays, song.isNew)
++			if err != nil {
++				return err
+ 			}
+ 		}
+ 	}
+-	for genre, songs := range groups {
+-		if genre != "" && len(songs) < minGenreSongs {
+-			delete(groups, genre)
++	return tx.Commit()
++}
++
++// weekContenders gives points to the songs listened to in a week and in the ones before it.
++func (s *Service) weekContenders(ctx context.Context, from, to time.Time, library map[string]songInfo) ([]contender, error) {
++	songs := map[string]*contender{}
++	heard := map[string]int{}
++	for week, weight := range weekWeights {
++		start := from.AddDate(0, 0, -7*week)
++		plays, err := s.playedBetween(ctx, start, nextPeriod(Week, start))
++		if err != nil {
++			return nil, err
++		}
++		for id, p := range plays {
++			info, exists := library[id]
++			if !exists || isBackground(info.genres) {
++				continue
++			}
++			song := songs[id]
++			if song == nil {
++				song = &contender{songID: id, info: info}
++				songs[id] = song
++			}
++			if week == 0 {
++				song.plays = p.plays
++			}
++			// In a week, a person more is always worth more than any number of plays.
++			song.score += weight * (10*p.listeners + min(p.plays, 9))
++			song.last = max(song.last, p.last)
++			heard[id] += p.plays
+ 		}
+ 	}
+-	return groups
++	var contenders []contender
++	for id, song := range songs {
++		if heard[id] < minPlays {
++			continue
++		}
++		song.isNew = song.info.added <= to.Unix() && song.info.added > to.Add(-newAlbumTime).Unix()
++		if song.isNew {
++			song.score *= newFactor
++		} else {
++			song.score *= usualFactor
++		}
++		contenders = append(contenders, *song)
++	}
++	return contenders, nil
+ }
+ 
+-// rank sorts the songs of a chart.
+-//
+-// previous is the chart of the period before, and times how many periods each song has been in
+-// this chart, which is updated.
+-func rank(songs []played, previous []Place, times map[string]int) []Place {
+-	slices.SortFunc(songs, func(a, b played) int {
++// monthContenders splits the songs listened to in a month into its charts: the one with all of them
++// and the ones by genre.
++func (s *Service) monthContenders(ctx context.Context, from, to time.Time, library map[string]songInfo) (map[string][]contender, error) {
++	plays, err := s.playedBetween(ctx, from, to)
++	if err != nil {
++		return nil, err
++	}
++	groups := map[string][]contender{}
++	for id, p := range plays {
++		info, exists := library[id]
++		if !exists || p.plays < minPlays {
++			continue
++		}
++		song := contender{songID: id, info: info, score: p.listeners*1_000_000 + p.plays, plays: p.plays, last: p.last}
++		groups[""] = append(groups[""], song)
++		for _, chart := range genreCharts {
++			if slices.ContainsFunc(info.genres, func(genre string) bool { return chart.includes(strings.ToLower(genre)) }) {
++				groups[chart.name] = append(groups[chart.name], song)
++			}
++		}
++	}
++	return groups, nil
++}
++
++// rank returns the songs that enter a chart, in its order.
++func rank(songs []contender) []contender {
++	slices.SortFunc(songs, func(a, b contender) int {
+ 		return cmp.Or(
+-			cmp.Compare(b.listeners, a.listeners),
+-			cmp.Compare(b.plays, a.plays),
++			cmp.Compare(b.score, a.score),
++			cmp.Compare(b.info.stars, a.info.stars),
+ 			cmp.Compare(b.last, a.last), // Some order is needed: the last one played goes first.
+ 			cmp.Compare(a.songID, b.songID),
+ 		)
+ 	})
+-	songs = songs[:min(len(songs), chartSize)]
+-	before := make(map[string]int, len(previous))
+-	for _, place := range previous {
+-		before[place.SongID] = place.Position
+-	}
+-	places := make([]Place, len(songs))
+-	for i, song := range songs {
+-		times[song.songID]++
+-		places[i] = Place{
+-			SongID: song.songID, Position: i + 1, Previous: before[song.songID],
+-			Times: times[song.songID], Plays: song.plays,
++	perAlbum := map[string]int{}
++	var places []contender
++	for _, song := range songs {
++		if perAlbum[song.info.albumID]++; perAlbum[song.info.albumID] > maxPerAlbum {
++			continue
++		}
++		if places = append(places, song); len(places) == chartSize {
++			break
+ 		}
+ 	}
+ 	return places
+ }
+ 
+-// periodStart returns when the week or the month of a moment started, in its time zone.
++// isBackground tells whether a song is a soundtrack or a video game and nothing else.
++func isBackground(genres []string) bool {
++	isLeftOut := false
++	for _, genre := range genres {
++		genre = strings.ToLower(genre)
++		if !slices.Contains(backgroundGenres, genre) {
++			return false
++		}
++		isLeftOut = isLeftOut || slices.Contains(leftOutGenres, genre)
++	}
++	return isLeftOut
++}
++
++// readCharts reads the charts of a period that starts and ends at some moments.
++func (s *Service) readCharts(ctx context.Context, period string, from, to time.Time) ([]Chart, error) {
++	rows, err := s.own.QueryContext(ctx, `
++		SELECT genre, position, song_id, previous, times, plays, new FROM charts
++		WHERE period = ? AND start = ? ORDER BY genre, position`, period, from.Unix())
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var charts []Chart
++	for rows.Next() {
++		var genre string
++		var p Place
++		if err := rows.Scan(&genre, &p.Position, &p.SongID, &p.Previous, &p.Times, &p.Plays, &p.New); err != nil {
++			return nil, err
++		}
++		if len(charts) == 0 || charts[len(charts)-1].Genre != genre {
++			charts = append(charts, Chart{Period: period, Genre: genre, From: from, To: to})
++		}
++		chart := &charts[len(charts)-1]
++		chart.Songs = append(chart.Songs, p)
++	}
++	slices.SortStableFunc(charts, func(a, b Chart) int {
++		return cmp.Compare(genreOrder(a.Genre), genreOrder(b.Genre))
++	})
++	return charts, rows.Err()
++}
++
++// genreOrder returns the place of the chart of a genre among the ones of its month; -1 for the one
++// with all of them.
++func genreOrder(genre string) int {
++	return slices.IndexFunc(genreCharts, func(chart genreChart) bool { return chart.name == genre })
++}
++
++// periodStart returns when the week or the month of a moment started, in its time zone. The weeks go
++// from Saturday to Saturday, and the months from midnight.
+ func periodStart(period string, t time.Time) time.Time {
+ 	year, month, day := t.Date()
+ 	if period == Month {
+ 		return time.Date(year, month, 1, 0, 0, 0, 0, t.Location())
+ 	}
+-	sinceMonday := (int(t.Weekday()) + 6) % 7
+-	return time.Date(year, month, day-sinceMonday, 0, 0, 0, 0, t.Location())
++	sinceSaturday := (int(t.Weekday()) + 1) % 7
++	if start := time.Date(year, month, day-sinceSaturday, weekStartHour, 0, 0, 0, t.Location()); !start.After(t) {
++		return start
++	}
++	return time.Date(year, month, day-sinceSaturday-7, weekStartHour, 0, 0, 0, t.Location())
+ }
+ 
+ // nextPeriod returns when the period after the one that starts at a moment starts.
+@@ -177,47 +372,53 @@ func nextPeriod(period string, start time.Time) time.Time {
+ 	return start.AddDate(0, 0, 7)
+ }
+ 
+-// playedBetween adds up the listens of each song in a period.
+-func (s *Service) playedBetween(ctx context.Context, from, to time.Time) ([]played, error) {
++// playedBetween adds up the listens of each song in a period, without the shortest songs.
++func (s *Service) playedBetween(ctx context.Context, from, to time.Time) (map[string]played, error) {
+ 	rows, err := s.own.QueryContext(ctx, `
+ 		SELECT song_id, count(DISTINCT user_id), count(*), max(time) FROM listens
+-		WHERE time >= ? AND time < ? AND title <> '' GROUP BY song_id HAVING count(*) >= ?`,
+-		from.Unix(), to.Unix(), minPlays)
++		WHERE time >= ? AND time < ? AND title <> '' AND duration >= ? GROUP BY song_id`,
++		from.Unix(), to.Unix(), minDuration)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	defer rows.Close()
+-	var songs []played
++	songs := map[string]played{}
+ 	for rows.Next() {
++		var id string
+ 		var p played
+-		if err := rows.Scan(&p.songID, &p.listeners, &p.plays, &p.last); err != nil {
++		if err := rows.Scan(&id, &p.listeners, &p.plays, &p.last); err != nil {
+ 			return nil, err
+ 		}
+-		songs = append(songs, p)
++		songs[id] = p
+ 	}
+ 	return songs, rows.Err()
+ }
+ 
+-// songGenres returns the genres of the songs with some listen that are still in the library.
+-func (s *Service) songGenres(ctx context.Context) (map[string][]string, error) {
++// songsListened returns the songs with some listen that are still in the library.
++func (s *Service) songsListened(ctx context.Context) (map[string]songInfo, error) {
+ 	rows, err := s.navidrome.QueryContext(ctx, `
+-		SELECT id, (SELECT json_group_array(value ->> '$.value') FROM json_each(tags, '$.genre')) FROM media_file
++		SELECT id, album_id, (SELECT json_group_array(value ->> '$.value') FROM json_each(tags, '$.genre')),
++			coalesce(unixepoch(created_at), 0), coalesce(stars, 0)
++		FROM media_file LEFT JOIN (
++			SELECT item_id, sum(rating) AS stars FROM annotation
++			WHERE item_type = 'media_file' AND rating > 0 GROUP BY item_id
++		) ON item_id = id
+ 		WHERE missing = 0 AND id IN (SELECT media_file_id FROM scrobbles)`)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	defer rows.Close()
+-	genres := map[string][]string{}
++	library := map[string]songInfo{}
+ 	for rows.Next() {
+-		var id, list string
+-		if err := rows.Scan(&id, &list); err != nil {
++		var id, genres string
++		var info songInfo
++		if err := rows.Scan(&id, &info.albumID, &genres, &info.added, &info.stars); err != nil {
+ 			return nil, err
+ 		}
+-		var names []string
+-		if err := json.Unmarshal([]byte(list), &names); err != nil {
++		if err := json.Unmarshal([]byte(genres), &info.genres); err != nil {
+ 			return nil, err
+ 		}
+-		genres[id] = names
++		library[id] = info
+ 	}
+-	return genres, rows.Err()
++	return library, rows.Err()
+ }
+diff --git a/core/flmusic/flmusic.go b/core/flmusic/flmusic.go
+index fbb01c80..a4f21a1c 100644
+--- a/core/flmusic/flmusic.go
++++ b/core/flmusic/flmusic.go
+@@ -2,7 +2,7 @@
+ // the playlist it came from, the plays of all the users together and the charts of the server.
+ //
+ // It lives in its own file, next to Navidrome's database, which is only read. Everything is worked
+-// out once a night (and when the server starts), never while someone waits for it.
++// out once a night, when a week ends and when the server starts, never while someone waits for it.
+ package flmusic
+ 
+ import (
+@@ -21,8 +21,11 @@ import (
+ 	"github.com/navidrome/navidrome/utils/singleton"
+ )
+ 
+-// Schedule is when the numbers are worked out: every day at 5:00.
+-const Schedule = "0 5 * * *"
++// When the numbers are worked out: every day at 5:00, and as soon as the week of the charts ends.
++const (
++	Schedule     = "0 5 * * *"
++	WeekSchedule = "0 8 * * 6"
++)
+ 
+ const fileName = "flmusic.db"
+ 
+@@ -45,7 +48,20 @@ CREATE TABLE IF NOT EXISTS listens (
+ 	duration    REAL NOT NULL DEFAULT 0,    -- Seconds
+ 	PRIMARY KEY (user_id, song_id, time)
+ ) WITHOUT ROWID;
+-CREATE INDEX IF NOT EXISTS listens_time ON listens (time);`
++CREATE INDEX IF NOT EXISTS listens_time ON listens (time);
++CREATE TABLE IF NOT EXISTS charts (
++	period   TEXT NOT NULL,
++	genre    TEXT NOT NULL,    -- Empty for all of them
++	start    INTEGER NOT NULL, -- Start of the period, in Unix seconds
++	position INTEGER NOT NULL,
++	song_id  TEXT NOT NULL,
++	previous INTEGER NOT NULL,
++	times    INTEGER NOT NULL,
++	plays    INTEGER NOT NULL,
++	new      INTEGER NOT NULL,
++	PRIMARY KEY (period, start, genre, position)
++) WITHOUT ROWID;
++CREATE INDEX IF NOT EXISTS charts_song ON charts (song_id, period, genre, start);`
+ 
+ // Service answers with the numbers of the last update.
+ type Service struct {
+diff --git a/core/flmusic/flmusic_test.go b/core/flmusic/flmusic_test.go
+index ff6dc1d0..dee94c51 100644
+--- a/core/flmusic/flmusic_test.go
++++ b/core/flmusic/flmusic_test.go
+@@ -18,7 +18,7 @@ var _ = Describe("Service", func() {
+ 		navidrome *sql.DB
+ 		s         *Service
+ 	)
+-	// A Monday. The last finished week starts on December 14th, and the last month is November.
++	// A Monday. The last finished week starts on Saturday 12th of December, and the last month is November.
+ 	now := time.Date(2026, 12, 21, 5, 0, 0, 0, time.UTC)
+ 	day := func(month time.Month, day int) time.Time { return time.Date(2026, month, day, 12, 0, 0, 0, time.UTC) }
+ 
+@@ -29,8 +29,13 @@ var _ = Describe("Service", func() {
+ 	}
+ 	addSong := func(id string) {
+ 		GinkgoHelper()
+-		exec(navidrome, `INSERT INTO media_file VALUES (?, ?, 'Artist', 'ar', 'Album', 'al', 1999, 2020, 180.5, 0,
+-			'{"genre":[{"id":"1","value":"Pop"},{"id":"2","value":"Rock"}]}')`, id, "Title "+id)
++		exec(navidrome, `INSERT INTO media_file VALUES (?, ?, 'Artist', 'ar', 'Album', ?, 1999, 2020, 180.5, 0,
++			'{"genre":[{"id":"1","value":"Pop"},{"id":"2","value":"Rock"}]}', '2020-05-01T10:00:00.123456789+02:00')`,
++			id, "Title "+id, "album of "+id)
++	}
++	change := func(id, column string, value any) {
++		GinkgoHelper()
++		exec(navidrome, "UPDATE media_file SET "+column+" = ? WHERE id = ?", value, id)
+ 	}
+ 	play := func(user, song string, times ...time.Time) {
+ 		GinkgoHelper()
+@@ -55,6 +60,7 @@ var _ = Describe("Service", func() {
+ 	}
+ 
+ 	BeforeEach(func() {
++		now = time.Date(2026, 12, 21, 5, 0, 0, 0, time.UTC)
+ 		ctx = context.Background()
+ 		folder = GinkgoT().TempDir()
+ 		db.Db() // Registers the driver.
+@@ -64,9 +70,9 @@ var _ = Describe("Service", func() {
+ 		// Only one connection, as in a query left open while another one starts would block.
+ 		navidrome.SetMaxOpenConns(1)
+ 		exec(navidrome, `
+-			CREATE TABLE media_file (id, title, artist, artist_id, album, album_id, original_year, year, duration, missing, tags);
++			CREATE TABLE media_file (id, title, artist, artist_id, album, album_id, original_year, year, duration, missing, tags, created_at);
+ 			CREATE TABLE scrobbles (media_file_id, user_id, submission_time);
+-			CREATE TABLE annotation (user_id, item_id, item_type, play_count);`)
++			CREATE TABLE annotation (user_id, item_id, item_type, play_count, rating);`)
+ 		s, err = open(navidrome, filepath.Join(folder, fileName))
+ 		Expect(err).ToNot(HaveOccurred())
+ 		DeferCleanup(func() {
+@@ -92,6 +98,8 @@ var _ = Describe("Service", func() {
+ 			exec(navidrome, "DELETE FROM media_file; DELETE FROM scrobbles")
+ 			update()
+ 			Expect(count("title = 'Title a'")).To(Equal(2))
++			now = now.AddDate(0, 0, 7)
++			update()
+ 			Expect(s.Chart(Week, "")).To(BeNil())
+ 		})
+ 
+@@ -153,8 +161,8 @@ var _ = Describe("Service", func() {
+ 
+ 	Describe("plays", func() {
+ 		It("adds up the ones of all the users", func() {
+-			exec(navidrome, `INSERT INTO annotation VALUES ('u1', 'a', 'media_file', 3), ('u2', 'a', 'media_file', 4),
+-				('u1', 'b', 'media_file', 0), ('u1', 'c', 'album', 9)`)
++			exec(navidrome, `INSERT INTO annotation VALUES ('u1', 'a', 'media_file', 3, 0), ('u2', 'a', 'media_file', 4, 0),
++				('u1', 'b', 'media_file', 0, 0), ('u1', 'c', 'album', 9, 0)`)
+ 			update()
+ 			Expect(s.Plays([]string{"a", "b", "c", "d"})).To(Equal(map[string]int{"a": 7}))
+ 		})
+@@ -173,19 +181,19 @@ var _ = Describe("Service", func() {
+ 			play("u1", "a", day(12, 14), day(12, 15))
+ 			play("u1", "b", day(12, 14), day(12, 15), day(12, 16))
+ 			play("u1", "c", day(12, 14))
+-			play("u2", "c", day(12, 20))
++			play("u2", "c", day(12, 18))
+ 			play("u1", "d", day(12, 14))
+ 			update()
+ 			chart := s.Chart(Week, "")
+ 			Expect(songs(Week, "")).To(Equal([]string{"c", "b", "a"}))
+ 			Expect(chart.Songs[1]).To(Equal(Place{SongID: "b", Position: 2, Times: 1, Plays: 3}))
+-			Expect(chart.From).To(BeTemporally("==", time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)))
+-			Expect(chart.To).To(BeTemporally("==", time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)))
++			Expect(chart.From).To(BeTemporally("==", time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)))
++			Expect(chart.To).To(BeTemporally("==", time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)))
+ 		})
+ 
+ 		It("doesn't count the week that hasn't finished", func() {
+ 			addSong("a")
+-			play("u1", "a", day(12, 14), day(12, 15), now.Add(-time.Hour))
++			play("u1", "a", day(12, 14), day(12, 15), day(12, 19))
+ 			update()
+ 			Expect(s.Chart(Week, "").Songs[0].Plays).To(Equal(2))
+ 		})
+@@ -193,16 +201,100 @@ var _ = Describe("Service", func() {
+ 		It("knows the position before and how many times each song was in the chart", func() {
+ 			addSong("a")
+ 			addSong("b")
+-			play("u1", "a", day(12, 1), day(12, 2), day(12, 14), day(12, 15))
+-			play("u1", "b", day(12, 1), day(12, 2), day(12, 3), day(12, 8), day(12, 9), day(12, 14), day(12, 15), day(12, 16))
++			// "a" isn't in the chart of October.
++			play("u1", "a", day(9, 1), day(9, 2), day(11, 14), day(11, 15), day(11, 16), day(11, 17))
++			play("u1", "b", day(9, 1), day(9, 2), day(9, 3), day(10, 8), day(10, 9), day(11, 14), day(11, 15))
+ 			update()
+-			// "a" was missing the week before.
+-			Expect(s.Chart(Week, "").Songs).To(Equal([]Place{
+-				{SongID: "b", Position: 1, Previous: 1, Times: 3, Plays: 3},
+-				{SongID: "a", Position: 2, Previous: 0, Times: 2, Plays: 2},
++			Expect(s.Chart(Month, "").Songs).To(Equal([]Place{
++				{SongID: "a", Position: 1, Previous: 0, Times: 2, Plays: 4},
++				{SongID: "b", Position: 2, Previous: 1, Times: 3, Plays: 2},
+ 			}))
+ 		})
+ 
++		It("remembers the weeks before, less and less", func() {
++			for _, id := range []string{"a", "b", "c", "old"} {
++				addSong(id)
++			}
++			play("u1", "a", day(12, 14), day(12, 15))                             // 4 x 12
++			play("u1", "b", day(12, 1), day(12, 8), day(12, 9))                   // 3 x 12 + 2 x 11
++			play("u1", "c", day(11, 24), day(11, 25), day(11, 26))                // 1 x 13
++			play("u1", "old", day(11, 16), day(11, 17), day(11, 18), day(11, 19)) // Too old
++			update()
++			Expect(songs(Week, "")).To(Equal([]string{"b", "a", "c"}))
++			Expect(s.Chart(Week, "").Songs[0]).To(Equal(Place{SongID: "b", Position: 1, Previous: 1, Times: 2}))
++		})
++
++		It("helps the songs added in the last four weeks, only in the week", func() {
++			addSong("a")
++			addSong("b")
++			change("b", "created_at", "2026-11-28T10:00:00+01:00")
++			play("u1", "a", day(11, 29), day(11, 30), day(12, 14), day(12, 15), day(12, 16))
++			play("u1", "b", day(11, 29), day(11, 30), day(12, 14), day(12, 15))
++			update()
++			Expect(songs(Week, "")).To(Equal([]string{"b", "a"}))
++			Expect(s.Chart(Week, "").Songs[0].New).To(BeTrue())
++			Expect(s.Chart(Week, "").Songs[1].New).To(BeFalse())
++			Expect(s.Chart(Month, "").Songs[0].New).To(BeFalse())
++		})
++
++		It("breaks the ties with the stars of all the users", func() {
++			for _, id := range []string{"a", "b", "c"} {
++				addSong(id)
++				play("u1", id, day(11, 14), day(11, 15), day(12, 14), day(12, 15))
++			}
++			exec(navidrome, `INSERT INTO annotation VALUES ('u1', 'b', 'media_file', 2, 1), ('u1', 'c', 'media_file', 2, 3),
++				('u2', 'c', 'media_file', 0, 1), ('u1', 'a', 'album', 0, 5)`)
++			update()
++			Expect(songs(Week, "")).To(Equal([]string{"c", "b", "a"}))
++			Expect(songs(Month, "")).To(Equal([]string{"c", "b", "a"}))
++		})
++
++		It("has two songs of an album at most, and no intros", func() {
++			for i, id := range []string{"a", "b", "c", "d"} {
++				addSong(id)
++				change(id, "album_id", "same")
++				for n := range 5 - i {
++					play("u1", id, day(12, 14).Add(time.Duration(n)*time.Hour))
++				}
++			}
++			change("a", "duration", 59)
++			update()
++			Expect(songs(Week, "")).To(Equal([]string{"b", "c"}))
++		})
++
++		It("leaves the soundtracks and the video games out of the week, but not of the month", func() {
++			for _, id := range []string{"a", "b"} {
++				addSong(id)
++				play("u1", id, day(11, 14), day(11, 15), day(12, 14), day(12, 15))
++			}
++			change("a", "tags", `{"genre":[{"value":"Video game"},{"value":"Ambience"}]}`)
++			update()
++			Expect(songs(Week, "")).To(Equal([]string{"b"}))
++			Expect(songs(Month, "")).To(ConsistOf("a", "b"))
++		})
++
++		DescribeTable("isBackground", func(expected bool, genres ...string) {
++			Expect(isBackground(genres)).To(Equal(expected))
++		},
++			Entry("nothing", false),
++			Entry("soundtrack", true, "Soundtrack"),
++			Entry("soundtrack of a concert", true, "Live", "Soundtrack"),
++			Entry("songs of a film", false, "Soundtrack", "Pop"),
++			Entry("only to relax", false, "Chillout", "Ambience"),
++		)
++
++		It("doesn't change a chart that is already made", func() {
++			addSong("a")
++			addSong("b")
++			play("u1", "a", day(12, 14), day(12, 15))
++			play("u1", "b", day(12, 14), day(12, 15), day(12, 16))
++			update()
++			play("u2", "a", day(12, 14))
++			exec(navidrome, "INSERT INTO annotation VALUES ('u1', 'a', 'media_file', 2, 5)")
++			update()
++			Expect(songs(Week, "")).To(Equal([]string{"b", "a"}))
++		})
++
+ 		It("has the genres with enough songs, only by month", func() {
+ 			for i := range minGenreSongs {
+ 				id := string(rune('a' + i))
+@@ -216,6 +308,26 @@ var _ = Describe("Service", func() {
+ 			Expect(s.Chart(Week, "Pop")).To(BeNil())
+ 		})
+ 
++		It("joins the genres that are close and leaves out the other ones", func() {
++			genres := []string{"Alternative Rock", "Metal", "Hard Rock", "Rock", "Power Metal"}
++			for i, genre := range append(genres, "Dance & DJ", "Electronic", "Electronic", "Dance & DJ", "Electronic",
++				"Video Game", "Video Game", "Video Game", "Video Game", "Video Game") {
++				id := string(rune('a' + i))
++				addSong(id)
++				change(id, "tags", `{"genre":[{"value":"`+genre+`"},{"value":"Metal and more"}]}`)
++				play("u1", id, day(11, 3), day(11, 4))
++			}
++			change("a", "tags", `{"genre":[{"value":"Alternative Rock"},{"value":"Rock"}]}`) // Only once.
++			update()
++			Expect(songs(Month, "Rock")).To(ConsistOf("a", "b", "c", "d", "e"))
++			Expect(songs(Month, "Dance & DJ")).To(ConsistOf("f", "g", "h", "i", "j"))
++			var names []string
++			for _, chart := range s.Charts() {
++				names = append(names, chart.Genre)
++			}
++			Expect(names).To(Equal([]string{"", "Rock", "Dance & DJ"}))
++		})
++
+ 		It("has 40 songs at most", func() {
+ 			for i := range chartSize + 5 {
+ 				id := string(rune('A' + i))
+@@ -226,12 +338,23 @@ var _ = Describe("Service", func() {
+ 			Expect(songs(Week, "")).To(HaveLen(chartSize))
+ 		})
+ 
++		DescribeTable("periodStart of a week", func(moment, expected time.Time) {
++			start := periodStart(Week, moment)
++			Expect(start).To(BeTemporally("==", expected))
++			Expect(periodStart(Week, start)).To(BeTemporally("==", start))
++		},
++			Entry("Saturday before 8:00", time.Date(2026, 12, 19, 7, 59, 59, 0, time.UTC), time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)),
++			Entry("Saturday at 8:00", time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC), time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)),
++			Entry("Sunday", time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC), time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)),
++			Entry("Friday of another year", time.Date(2027, 1, 1, 23, 0, 0, 0, time.UTC), time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC)),
++		)
++
+ 		It("keeps the weeks whole when the clocks change", func() {
+ 			madrid, err := time.LoadLocation("Europe/Madrid")
+ 			Expect(err).ToNot(HaveOccurred())
+ 			start := periodStart(Week, time.Date(2026, 10, 25, 23, 0, 0, 0, madrid))
+-			Expect(start).To(BeTemporally("==", time.Date(2026, 10, 19, 0, 0, 0, 0, madrid)))
+-			Expect(nextPeriod(Week, start)).To(BeTemporally("==", time.Date(2026, 10, 26, 0, 0, 0, 0, madrid)))
++			Expect(start).To(BeTemporally("==", time.Date(2026, 10, 24, 8, 0, 0, 0, madrid)))
++			Expect(nextPeriod(Week, start)).To(BeTemporally("==", time.Date(2026, 10, 31, 8, 0, 0, 0, madrid)))
+ 		})
+ 	})
+ 
+diff --git a/server/nativeapi/flmusic.go b/server/nativeapi/flmusic.go
+index bf8201e1..1b99446d 100644
+--- a/server/nativeapi/flmusic.go
++++ b/server/nativeapi/flmusic.go
+@@ -23,10 +23,17 @@ type chartResponse struct {
+ 	Songs []chartSong `json:"songs"`
+ }
+ 
++// chartSummary is a chart without its songs, except the first one.
++type chartSummary struct {
++	flmusic.Chart
++	Count int              `json:"count"`
++	First *model.MediaFile `json:"first"` // Null if the user can't see it.
++}
++
+ // addFLMusicRoute adds what only the FL.music apps use. It never says who listened to something.
+ //
+ //   - GET /flmusic/plays?id=... - Plays of some songs by all the users, by song id.
+-//   - GET /flmusic/charts - The charts there are, without their songs.
++//   - GET /flmusic/charts - The charts there are, each one with its first song.
+ //   - GET /flmusic/chart?period=week|month&genre=... - A chart with its songs.
+ func (api *Router) addFLMusicRoute(r chi.Router) {
+ 	r.Route("/flmusic", func(r chi.Router) {
+@@ -34,11 +41,13 @@ func (api *Router) addFLMusicRoute(r chi.Router) {
+ 			writeJSON(w, r, flmusic.GetInstance().Plays(r.URL.Query()["id"]))
+ 		})
+ 		r.Get("/charts", func(w http.ResponseWriter, r *http.Request) {
+-			charts := flmusic.GetInstance().Charts()
+-			if charts == nil {
+-				charts = []flmusic.Chart{}
++			response, err := summarizeCharts(api.ds.MediaFile(r.Context()), flmusic.GetInstance().Charts())
++			if err != nil {
++				log.Error(r.Context(), "Error reading the first songs of the charts", err)
++				http.Error(w, err.Error(), http.StatusInternalServerError)
++				return
+ 			}
+-			writeJSON(w, r, charts)
++			writeJSON(w, r, response)
+ 		})
+ 		r.Get("/chart", func(w http.ResponseWriter, r *http.Request) {
+ 			query := r.URL.Query()
+@@ -60,18 +69,10 @@ func (api *Router) addFLMusicRoute(r chi.Router) {
+ 
+ // fillChart adds the songs to a chart, without the ones the user can't see.
+ func fillChart(repo model.MediaFileRepository, chart *flmusic.Chart) (*chartResponse, error) {
+-	ids := make([]string, len(chart.Songs))
+-	for i, place := range chart.Songs {
+-		ids[i] = place.SongID
+-	}
+-	found, err := repo.GetAll(model.QueryOptions{Filters: squirrel.Eq{"media_file.id": ids}})
++	byID, err := songsByID(repo, chart.Songs)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	byID := make(map[string]model.MediaFile, len(found))
+-	for _, song := range found {
+-		byID[song.ID] = song
+-	}
+ 	response := &chartResponse{Chart: *chart, Songs: []chartSong{}}
+ 	for _, place := range chart.Songs {
+ 		if song, ok := byID[place.SongID]; ok {
+@@ -81,6 +82,43 @@ func fillChart(repo model.MediaFileRepository, chart *flmusic.Chart) (*chartResp
+ 	return response, nil
+ }
+ 
++// summarizeCharts adds to some charts how many songs they have and the first one.
++func summarizeCharts(repo model.MediaFileRepository, charts []flmusic.Chart) ([]chartSummary, error) {
++	firsts := make([]flmusic.Place, len(charts))
++	for i, chart := range charts {
++		firsts[i] = chart.Songs[0] // They are never empty.
++	}
++	byID, err := songsByID(repo, firsts)
++	if err != nil {
++		return nil, err
++	}
++	summaries := make([]chartSummary, len(charts))
++	for i, chart := range charts {
++		summaries[i] = chartSummary{Chart: chart, Count: len(chart.Songs)}
++		if song, ok := byID[firsts[i].SongID]; ok {
++			summaries[i].First = &song
++		}
++	}
++	return summaries, nil
++}
++
++// songsByID reads the songs of some places that the user can see.
++func songsByID(repo model.MediaFileRepository, places []flmusic.Place) (map[string]model.MediaFile, error) {
++	ids := make([]string, len(places))
++	for i, place := range places {
++		ids[i] = place.SongID
++	}
++	found, err := repo.GetAll(model.QueryOptions{Filters: squirrel.Eq{"media_file.id": ids}})
++	if err != nil {
++		return nil, err
++	}
++	byID := make(map[string]model.MediaFile, len(found))
++	for _, song := range found {
++		byID[song.ID] = song
++	}
++	return byID, nil
++}
++
+ // writeJSON answers with a value as JSON.
+ func writeJSON(w http.ResponseWriter, r *http.Request, value any) {
+ 	w.Header().Set("Content-Type", "application/json")
+diff --git a/server/nativeapi/flmusic_test.go b/server/nativeapi/flmusic_test.go
+index d339ea05..40129491 100644
+--- a/server/nativeapi/flmusic_test.go
++++ b/server/nativeapi/flmusic_test.go
+@@ -40,4 +40,23 @@ var _ = Describe("FL.music endpoints", func() {
+ 		Expect(got.Songs[1].Position).To(Equal(3))
+ 		Expect(got.Songs[1].Song.ID).To(Equal("a"))
+ 	})
++
++	It("lists the charts with their first song, if it can be seen", func() {
++		repo := tests.CreateMockMediaFileRepo()
++		repo.SetData(model.MediaFiles{{ID: "a", Title: "Song A"}})
++
++		summaries, err := summarizeCharts(repo, []flmusic.Chart{
++			{Period: flmusic.Week, Songs: []flmusic.Place{{SongID: "a"}, {SongID: "b"}}},
++			{Period: flmusic.Month, Genre: "Pop", Songs: []flmusic.Place{{SongID: "b"}}},
++		})
++
++		Expect(err).ToNot(HaveOccurred())
++		Expect(summaries).To(HaveLen(2))
++		Expect(summaries[0].Count).To(Equal(2))
++		Expect(summaries[0].First.Title).To(Equal("Song A"))
++		Expect(summaries[1].First).To(BeNil())
++		none, err := summarizeCharts(repo, nil)
++		Expect(err).ToNot(HaveOccurred())
++		Expect(json.Marshal(none)).To(MatchJSON("[]"))
++	})
+ })

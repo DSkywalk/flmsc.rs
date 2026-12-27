@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Deluan <deluan@navidrome.org>
+Date: Sat, 28 Nov 2026 10:25:51 -0500
+Subject: [PATCH 23/51] fix(subsonic): make getAvatar answer only for the
+ logged-in user
+
+getAvatar now follows the same rule as getUser and getUsers, which only
+return the authenticated user. A request for any other username returns
+error 50 (not authorized), for regular users and admins alike.
+
+The handler now reads the email from the user the auth middleware already
+put in the request context, so it no longer queries the database on every
+call.
+
+Signed-off-by: Deluan <deluan@navidrome.org>
+(cherry picked from commit 62256712f5d716cd07bf4ab61ebeda725bd3e805)
+
+Adapted to v0.63.2: conflict in the surrounding code only.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ server/subsonic/media_retrieval.go      | 14 ++++---
+ server/subsonic/media_retrieval_test.go | 49 +++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+), 5 deletions(-)
+
+diff --git a/server/subsonic/media_retrieval.go b/server/subsonic/media_retrieval.go
+index 089a1fdd..71228050 100644
+--- a/server/subsonic/media_retrieval.go
++++ b/server/subsonic/media_retrieval.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/navidrome/navidrome/consts"
+ 	"github.com/navidrome/navidrome/log"
+ 	"github.com/navidrome/navidrome/model"
++	"github.com/navidrome/navidrome/model/request"
+ 	"github.com/navidrome/navidrome/resources"
+ 	"github.com/navidrome/navidrome/server/subsonic/responses"
+ 	"github.com/navidrome/navidrome/utils/gravatar"
+@@ -28,15 +29,18 @@ func (api *Router) GetAvatar(w http.ResponseWriter, r *http.Request) (*responses
+ 		return nil, err
+ 	}
+ 	ctx := r.Context()
+-	u, err := api.ds.User(ctx).FindByUsername(username)
+-	if err != nil {
+-		return nil, err
++	loggedUser, ok := request.UserFrom(ctx)
++	if !ok {
++		return nil, newError(responses.ErrorGeneric, "Internal error")
++	}
++	if !strings.EqualFold(username, loggedUser.UserName) {
++		return nil, newError(responses.ErrorAuthorizationFail)
+ 	}
+-	if u.Email == "" {
++	if loggedUser.Email == "" {
+ 		log.Warn(ctx, "User needs an email for gravatar to work", "username", username)
+ 		return api.getPlaceHolderAvatar(w, r)
+ 	}
+-	http.Redirect(w, r, gravatar.Url(u.Email, 0), http.StatusFound) //nolint:gosec // URL is not constructed from user input
++	http.Redirect(w, r, gravatar.Url(loggedUser.Email, 0), http.StatusFound)
+ 	return nil, nil
+ }
+ 
+diff --git a/server/subsonic/media_retrieval_test.go b/server/subsonic/media_retrieval_test.go
+index 9331dfbe..5c6870a6 100644
+--- a/server/subsonic/media_retrieval_test.go
++++ b/server/subsonic/media_retrieval_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"io"
++	"net/http"
+ 	"net/http/httptest"
+ 	"path/filepath"
+ 	"slices"
+@@ -17,7 +18,10 @@ import (
+ 	"github.com/navidrome/navidrome/core/artwork"
+ 	"github.com/navidrome/navidrome/core/lyrics"
+ 	"github.com/navidrome/navidrome/model"
++	"github.com/navidrome/navidrome/model/request"
++	"github.com/navidrome/navidrome/server/subsonic/responses"
+ 	"github.com/navidrome/navidrome/tests"
++	"github.com/navidrome/navidrome/utils/gravatar"
+ 	. "github.com/onsi/ginkgo/v2"
+ 	. "github.com/onsi/gomega"
+ )
+@@ -110,6 +114,51 @@ var _ = Describe("MediaRetrievalController", func() {
+ 		})
+ 	})
+ 
++	Describe("GetAvatar", func() {
++		regular := model.User{ID: "u1", UserName: "regular", Email: "regular@example.com"}
++		other := model.User{ID: "u2", UserName: "other", Email: "other@example.com"}
++		admin := model.User{ID: "u3", UserName: "admin", IsAdmin: true}
++
++		BeforeEach(func() {
++			conf.Server.EnableGravatar = true
++		})
++
++		getAvatar := func(caller model.User, username string) error {
++			GinkgoHelper()
++			r := newGetRequest("username=" + username)
++			r = r.WithContext(request.WithUser(r.Context(), caller))
++			_, err := router.GetAvatar(w, r)
++			return err
++		}
++
++		expectNotAuthorized := func(err error) {
++			GinkgoHelper()
++			var subErr subError
++			Expect(errors.As(err, &subErr)).To(BeTrue())
++			Expect(subErr.code).To(Equal(responses.ErrorAuthorizationFail))
++			Expect(w.Header().Get("Location")).To(BeEmpty())
++		}
++
++		It("redirects to the caller's own gravatar", func() {
++			Expect(getAvatar(regular, "REGULAR")).To(Succeed())
++
++			Expect(w.Code).To(Equal(http.StatusFound))
++			Expect(w.Header().Get("Location")).To(Equal(gravatar.Url(regular.Email, 0)))
++		})
++
++		It("refuses a regular user another user's avatar", func() {
++			expectNotAuthorized(getAvatar(regular, other.UserName))
++		})
++
++		It("refuses an unknown username the same way", func() {
++			expectNotAuthorized(getAvatar(regular, "no-such-user"))
++		})
++
++		It("refuses an admin another user's avatar, like getUser", func() {
++			expectNotAuthorized(getAvatar(admin, other.UserName))
++		})
++	})
++
+ 	Describe("GetLyrics", func() {
+ 		It("should return data for given artist & title", func() {
+ 			r := newGetRequest("artist=Rick+Astley", "title=Never+Gonna+Give+You+Up")

@@ -1,0 +1,557 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Fri, 20 Nov 2026 09:20:58 -0500
+Subject: [PATCH 21/51] fix(server): bound JSON request bodies on queue, quick
+ connect and admin routes (#6506)
+
+(cherry picked from commit a143ecb5c1380cfb2d9a467b0e222df384a54964)
+
+Adapted to v0.63.2: left out the Jellyfin and quick connect parts, which this version does not have.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/playlists/playlists.go        | 11 ++++++++
+ core/playlists/playlists_test.go   | 14 ++++++++++
+ server/middlewares.go              | 39 +++++++++++++++++++++++++++
+ server/middlewares_test.go         | 42 ++++++++++++++++++++++++++++++
+ server/nativeapi/library.go        |  5 ++--
+ server/nativeapi/library_test.go   | 10 +++++++
+ server/nativeapi/native_api.go     |  3 +++
+ server/nativeapi/playlists.go      | 19 +++++++-------
+ server/nativeapi/playlists_test.go | 40 ++++++++++++++++++++++++----
+ server/nativeapi/plugin.go         |  7 ++---
+ server/nativeapi/plugin_test.go    | 14 ++++++++++
+ server/nativeapi/queue.go          |  8 ++++--
+ server/nativeapi/queue_test.go     | 31 ++++++++++++++++++++++
+ 13 files changed, 220 insertions(+), 23 deletions(-)
+
+diff --git a/core/playlists/playlists.go b/core/playlists/playlists.go
+index 286bb332..ffeb7459 100644
+--- a/core/playlists/playlists.go
++++ b/core/playlists/playlists.go
+@@ -3,6 +3,7 @@ package playlists
+ import (
+ 	"context"
+ 	"io"
++	"math"
+ 	"os"
+ 	"path/filepath"
+ 	"strconv"
+@@ -29,6 +30,16 @@ func TooManyTracks(n int) bool {
+ 	return limit > 0 && n > limit
+ }
+ 
++// MaxRequestBytes is a body limit that grows with MaxTracksPerRequest, so raising the track limit is not undone by a 413.
++// It never goes below floor, and there is no limit when the track limit is 0.
++func MaxRequestBytes(floor, perTrack int64) int64 {
++	tracks := MaxTracksPerRequest()
++	if tracks == 0 {
++		return math.MaxInt64
++	}
++	return max(floor, int64(tracks)*perTrack)
++}
++
+ type Playlists interface {
+ 	// Reads
+ 	GetAll(ctx context.Context, options ...model.QueryOptions) (model.Playlists, error)
+diff --git a/core/playlists/playlists_test.go b/core/playlists/playlists_test.go
+index f849a0a2..eeb4d559 100644
+--- a/core/playlists/playlists_test.go
++++ b/core/playlists/playlists_test.go
+@@ -2,6 +2,7 @@ package playlists_test
+ 
+ import (
+ 	"context"
++	"math"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -411,3 +412,16 @@ var _ = Describe("Playlists", func() {
+ 		})
+ 	})
+ })
++
++var _ = Describe("MaxRequestBytes", func() {
++	DescribeTable("scales the body limit with DevMaxPlaylistTracksPerRequest",
++		func(tracks int, expected int64) {
++			DeferCleanup(configtest.SetupConfig())
++			conf.Server.DevMaxPlaylistTracksPerRequest = tracks
++			Expect(playlists.MaxRequestBytes(4<<20, 64)).To(Equal(expected))
++		},
++		Entry("keeps the floor when the tracks need less", 50_000, int64(4<<20)),
++		Entry("grows past the floor when the tracks need more", 100_000, int64(6_400_000)),
++		Entry("has no limit when the track limit is 0", 0, int64(math.MaxInt64)),
++	)
++})
+diff --git a/server/middlewares.go b/server/middlewares.go
+index d0818a5d..77d85d1c 100644
+--- a/server/middlewares.go
++++ b/server/middlewares.go
+@@ -6,6 +6,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"io/fs"
+ 	"net"
+ 	"net/http"
+@@ -392,3 +393,41 @@ func UpdateLastAccessMiddleware(ds model.DataStore) func(next http.Handler) http
+ 		})
+ 	}
+ }
++
++// DecodeJSONBody decodes exactly one JSON value of at most limit bytes into v, answering 413 or 400 itself on failure.
++func DecodeJSONBody(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
++	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
++	if err := dec.Decode(v); err != nil {
++		status, msg := jsonBodyError(err)
++		http.Error(w, msg, status)
++		return false
++	}
++	// Decode alone would ignore anything after the first value.
++	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
++		status, msg := jsonBodyError(err)
++		if status == http.StatusBadRequest {
++			msg = "Request body must only contain a single JSON value"
++		}
++		http.Error(w, msg, status)
++		return false
++	}
++	return true
++}
++
++func jsonBodyError(err error) (int, string) {
++	var syntaxErr *json.SyntaxError
++	var typeErr *json.UnmarshalTypeError
++	var sizeErr *http.MaxBytesError
++	switch {
++	case errors.As(err, &sizeErr):
++		return http.StatusRequestEntityTooLarge, fmt.Sprintf("Request body must not be larger than %d bytes", sizeErr.Limit)
++	case errors.Is(err, io.EOF):
++		return http.StatusBadRequest, "Request body must not be empty"
++	case errors.As(err, &syntaxErr):
++		return http.StatusBadRequest, fmt.Sprintf("Request body contains badly-formed JSON (at position %d)", syntaxErr.Offset)
++	case errors.As(err, &typeErr):
++		return http.StatusBadRequest, fmt.Sprintf("Request body contains an invalid value for the %q field (at position %d)", typeErr.Field, typeErr.Offset)
++	default:
++		return http.StatusBadRequest, "Request body contains badly-formed JSON"
++	}
++}
+diff --git a/server/middlewares_test.go b/server/middlewares_test.go
+index a3fbb42d..b56c5a42 100644
+--- a/server/middlewares_test.go
++++ b/server/middlewares_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"net/http/httptest"
+ 	"net/url"
+ 	"os"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/go-chi/chi/v5"
+@@ -504,3 +505,44 @@ var _ = Describe("middlewares", func() {
+ 		})
+ 	})
+ })
++
++var _ = Describe("DecodeJSONBody", func() {
++	type payload struct {
++		Name string `json:"name"`
++	}
++	decode := func(body string, limit int64) (*httptest.ResponseRecorder, payload, bool) {
++		w := httptest.NewRecorder()
++		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
++		var v payload
++		ok := DecodeJSONBody(w, r, limit, &v)
++		return w, v, ok
++	}
++
++	It("decodes one JSON value, allowing trailing whitespace", func() {
++		_, v, ok := decode("{\"name\":\"Mix\"}\r\n\t ", 1024)
++		Expect(ok).To(BeTrue())
++		Expect(v.Name).To(Equal("Mix"))
++	})
++
++	DescribeTable("answers 400 with the reason for a body that is not exactly one JSON value",
++		func(body, reason string) {
++			w, _, ok := decode(body, 1024)
++			Expect(ok).To(BeFalse())
++			Expect(w.Code).To(Equal(http.StatusBadRequest))
++			Expect(w.Body.String()).To(Equal(reason + "\n"))
++		},
++		Entry("empty body", "", "Request body must not be empty"),
++		Entry("truncated JSON", `{"name":`, "Request body contains badly-formed JSON"),
++		Entry("a syntax error", `{"name":"Mix",}`, "Request body contains badly-formed JSON (at position 15)"),
++		Entry("a wrong field type", `{"name":1}`, `Request body contains an invalid value for the "name" field (at position 9)`),
++		Entry("trailing garbage", `{"name":"Mix"} x`, "Request body must only contain a single JSON value"),
++		Entry("a second JSON value", `{"name":"Mix"}{"name":"Other"}`, "Request body must only contain a single JSON value"),
++	)
++
++	It("answers 413 with the limit for a body over it", func() {
++		w, _, ok := decode(`{"name":"`+strings.Repeat("x", 64)+`"}`, 32)
++		Expect(ok).To(BeFalse())
++		Expect(w.Code).To(Equal(http.StatusRequestEntityTooLarge))
++		Expect(w.Body.String()).To(Equal("Request body must not be larger than 32 bytes\n"))
++	})
++})
+diff --git a/server/nativeapi/library.go b/server/nativeapi/library.go
+index 1636e1db..33dd8475 100644
+--- a/server/nativeapi/library.go
++++ b/server/nativeapi/library.go
+@@ -10,6 +10,7 @@ import (
+ 	"github.com/navidrome/navidrome/core"
+ 	"github.com/navidrome/navidrome/log"
+ 	"github.com/navidrome/navidrome/model"
++	"github.com/navidrome/navidrome/server"
+ )
+ 
+ // User-library association endpoints (admin only)
+@@ -65,9 +66,7 @@ func setUserLibraries(service core.Library) http.HandlerFunc {
+ 		var request struct {
+ 			LibraryIDs []int `json:"libraryIds"`
+ 		}
+-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+-			log.Error(r.Context(), "Error decoding request", err)
+-			http.Error(w, "Invalid request body", http.StatusBadRequest)
++		if !server.DecodeJSONBody(w, r, maxSmallJSONBody, &request) {
+ 			return
+ 		}
+ 
+diff --git a/server/nativeapi/library_test.go b/server/nativeapi/library_test.go
+index 9b706184..e40a7c75 100644
+--- a/server/nativeapi/library_test.go
++++ b/server/nativeapi/library_test.go
+@@ -320,6 +320,16 @@ var _ = Describe("Library API", func() {
+ 			})
+ 
+ 			Describe("PUT /api/user/{id}/library", func() {
++				It("rejects a body over the size limit with 413", func() {
++					body := `{"libraryIds":[1],"pad":"` + strings.Repeat("x", maxSmallJSONBody) + `"}`
++					req := createAuthenticatedRequest("PUT", fmt.Sprintf("/user/%s/library", regularUser.ID), bytes.NewBufferString(body), adminToken)
++					w := httptest.NewRecorder()
++
++					router.ServeHTTP(w, req)
++
++					Expect(w.Code).To(Equal(http.StatusRequestEntityTooLarge))
++				})
++
+ 				It("sets user's libraries", func() {
+ 					request := map[string][]int{
+ 						"libraryIds": {1, 2},
+diff --git a/server/nativeapi/native_api.go b/server/nativeapi/native_api.go
+index 683e4c59..8664bc80 100644
+--- a/server/nativeapi/native_api.go
++++ b/server/nativeapi/native_api.go
+@@ -120,6 +120,9 @@ func (api *Router) RX(r chi.Router, pathPrefix string, constructor rest.Reposito
+ 	})
+ }
+ 
++// maxSmallJSONBody bounds the JSON bodies that only carry a few fields.
++const maxSmallJSONBody = 64 << 10
++
+ func (api *Router) addPlaylistRoute(r chi.Router) {
+ 	constructor := func(ctx context.Context) rest.Repository {
+ 		return api.playlists.NewRepository(ctx)
+diff --git a/server/nativeapi/playlists.go b/server/nativeapi/playlists.go
+index 4914f9f6..58fb22f0 100644
+--- a/server/nativeapi/playlists.go
++++ b/server/nativeapi/playlists.go
+@@ -16,6 +16,7 @@ import (
+ 	"github.com/navidrome/navidrome/core/playlists"
+ 	"github.com/navidrome/navidrome/log"
+ 	"github.com/navidrome/navidrome/model"
++	"github.com/navidrome/navidrome/server"
+ 	"github.com/navidrome/navidrome/utils/req"
+ 	"github.com/navidrome/navidrome/utils/str"
+ )
+@@ -34,8 +35,8 @@ func writePlaylistError(w http.ResponseWriter, err error, defaultStatus int) {
+ 	}
+ }
+ 
+-// maxPlaylistJSONBody fits the default track limit's ids (about 1.3 MiB) with room to spare.
+-const maxPlaylistJSONBody = 4 << 20
++// maxPlaylistJSONBody leaves about 64 bytes per track id, with a 4 MiB floor.
++func maxPlaylistJSONBody() int64 { return playlists.MaxRequestBytes(4<<20, 64) }
+ 
+ // maxContainerIDs keeps album, artist and disc lists under SQLite's variable and expression-depth limits.
+ const maxContainerIDs = 500
+@@ -43,7 +44,7 @@ const maxContainerIDs = 500
+ // limitPlaylistJSON buffers the body so an oversized one is a 413: deluan/rest answers any read error with 422.
+ func limitPlaylistJSON(next http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPlaylistJSONBody))
++		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPlaylistJSONBody()))
+ 		if err != nil {
+ 			writePlaylistError(w, err, http.StatusBadRequest)
+ 			return
+@@ -84,13 +85,13 @@ func getPlaylistTrack(pls playlists.Playlists) http.HandlerFunc {
+ 	return playlistTracksHandler(pls, rest.Get, func(*http.Request) bool { return true })
+ }
+ 
+-// maxM3UUploadSize fits the default track limit's entries with long paths and #EXTINF lines.
+-const maxM3UUploadSize = 32 << 20
++// maxM3UUploadSize leaves about 512 bytes per entry for long paths and #EXTINF lines, with a 32 MiB floor.
++func maxM3UUploadSize() int64 { return playlists.MaxRequestBytes(32<<20, 512) }
+ 
+ func createPlaylistFromM3U(pls playlists.Playlists) http.HandlerFunc {
+ 	return func(w http.ResponseWriter, r *http.Request) {
+ 		ctx := r.Context()
+-		pl, err := pls.ImportM3U(ctx, http.MaxBytesReader(w, r.Body, maxM3UUploadSize))
++		pl, err := pls.ImportM3U(ctx, http.MaxBytesReader(w, r.Body, maxM3UUploadSize()))
+ 		if err != nil {
+ 			log.Error(r.Context(), "Error parsing playlist", err)
+ 			// TODO: consider returning StatusBadRequest for playlists that are malformed
+@@ -168,7 +169,7 @@ func addToPlaylist(pls playlists.Playlists) http.HandlerFunc {
+ 		p := req.Params(r)
+ 		playlistId, _ := p.String(":playlistId")
+ 		var payload addTracksPayload
+-		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxPlaylistJSONBody)).Decode(&payload)
++		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxPlaylistJSONBody())).Decode(&payload)
+ 		if err != nil {
+ 			writePlaylistError(w, err, http.StatusBadRequest)
+ 			return
+@@ -223,9 +224,7 @@ func reorderItem(pls playlists.Playlists) http.HandlerFunc {
+ 			return
+ 		}
+ 		var payload reorderPayload
+-		err := json.NewDecoder(r.Body).Decode(&payload)
+-		if err != nil {
+-			http.Error(w, err.Error(), http.StatusBadRequest)
++		if !server.DecodeJSONBody(w, r, maxSmallJSONBody, &payload) {
+ 			return
+ 		}
+ 		newPos, err := strconv.Atoi(payload.InsertBefore)
+diff --git a/server/nativeapi/playlists_test.go b/server/nativeapi/playlists_test.go
+index b3f9b002..50f77b23 100644
+--- a/server/nativeapi/playlists_test.go
++++ b/server/nativeapi/playlists_test.go
+@@ -148,6 +148,7 @@ var _ = Describe("Playlist Tracks Endpoint", func() {
+ 			},
+ 			Entry("exactly the limit", 5, 5),
+ 			Entry("any number when the limit is 0", 0, 6),
++			Entry("a raised limit, in a body larger than 4 MiB", 200_000, 200_000),
+ 		)
+ 
+ 		DescribeTable("rejects oversized requests with 413 without adding anything",
+@@ -173,7 +174,7 @@ var _ = Describe("Playlist Tracks Endpoint", func() {
+ 				}
+ 			}),
+ 			Entry("a body over the size limit", func() any {
+-				return map[string]any{"ids": []string{strings.Repeat("x", maxPlaylistJSONBody)}}
++				return map[string]any{"ids": []string{strings.Repeat("x", int(maxPlaylistJSONBody()))}}
+ 			}),
+ 		)
+ 	})
+@@ -189,8 +190,18 @@ var _ = Describe("Playlist Tracks Endpoint", func() {
+ 			Expect(plsSvc.repo.(*mockPlaylistRestRepo).saved).To(HaveExactElements(HaveField("Name", "Mix")))
+ 		})
+ 
++		It("accepts a JSON body larger than 4 MiB when the track limit is raised", func() {
++			conf.Server.DevMaxPlaylistTracksPerRequest = 100_000
++			body := jsonBody(map[string]any{"name": strings.Repeat("x", 4<<20)})
++			req := createAuthenticatedRequestWithBody("POST", "/playlist", body)
++			router.ServeHTTP(w, req)
++
++			Expect(w.Code).To(Equal(http.StatusOK))
++			Expect(plsSvc.repo.(*mockPlaylistRestRepo).saved).To(HaveLen(1))
++		})
++
+ 		It("rejects a JSON body over the size limit with 413", func() {
+-			body := jsonBody(map[string]any{"name": strings.Repeat("x", maxPlaylistJSONBody)})
++			body := jsonBody(map[string]any{"name": strings.Repeat("x", int(maxPlaylistJSONBody()))})
+ 			req := createAuthenticatedRequestWithBody("POST", "/playlist", body)
+ 			router.ServeHTTP(w, req)
+ 
+@@ -201,7 +212,7 @@ var _ = Describe("Playlist Tracks Endpoint", func() {
+ 
+ 	Describe("PUT /playlist/{id}", func() {
+ 		It("rejects a JSON body over the size limit with 413", func() {
+-			body := jsonBody(map[string]any{"comment": strings.Repeat("x", maxPlaylistJSONBody)})
++			body := jsonBody(map[string]any{"comment": strings.Repeat("x", int(maxPlaylistJSONBody()))})
+ 			req := createAuthenticatedRequestWithBody("PUT", "/playlist/pls-1", body)
+ 			router.ServeHTTP(w, req)
+ 
+@@ -216,7 +227,7 @@ var _ = Describe("Playlist Tracks Endpoint", func() {
+ 			mw := multipart.NewWriter(&buf)
+ 			part, err := mw.CreateFormFile("image", "cover.png")
+ 			Expect(err).ToNot(HaveOccurred())
+-			_, err = part.Write(bytes.Repeat([]byte{0}, maxPlaylistJSONBody+1))
++			_, err = part.Write(bytes.Repeat([]byte{0}, int(maxPlaylistJSONBody())+1))
+ 			Expect(err).ToNot(HaveOccurred())
+ 			Expect(mw.Close()).To(Succeed())
+ 
+@@ -357,14 +368,33 @@ var _ = Describe("createPlaylistFromM3U", func() {
+ 		Expect(w.Body.String()).To(ContainSubstring(filepath.FromSlash("/music/song.mp3")))
+ 	})
+ 
++	It("reads an upload larger than 32 MiB when the track limit is raised", func() {
++		DeferCleanup(configtest.SetupConfig())
++		conf.Server.DevMaxPlaylistTracksPerRequest = 100_000
++		body := strings.NewReader(strings.Repeat("x", 32<<20+1))
++		w := upload(&mockPlaylistsService{importM3UFn: drainingImport}, body)
++
++		Expect(w.Code).To(Equal(http.StatusCreated))
++	})
++
+ 	It("rejects a body larger than the upload limit", func() {
+-		body := strings.NewReader(strings.Repeat("x", maxM3UUploadSize+1))
++		body := strings.NewReader(strings.Repeat("x", int(maxM3UUploadSize())+1))
+ 		w := upload(&mockPlaylistsService{importM3UFn: drainingImport}, body)
+ 
+ 		Expect(w.Code).To(Equal(http.StatusRequestEntityTooLarge))
+ 	})
+ })
+ 
++var _ = Describe("reorderItem", func() {
++	It("rejects a body over the size limit with 413", func() {
++		body := `{"insert_before":"` + strings.Repeat("1", maxSmallJSONBody) + `"}`
++		req := httptest.NewRequest(http.MethodPut, "/playlist/pls-1/tracks/1?:id=1", strings.NewReader(body))
++		w := httptest.NewRecorder()
++		reorderItem(&mockPlaylistsService{})(w, req)
++		Expect(w.Code).To(Equal(http.StatusRequestEntityTooLarge))
++	})
++})
++
+ var _ = Describe("writePlaylistError", func() {
+ 	DescribeTable("maps a service error to an HTTP status",
+ 		func(err error, expected int) {
+diff --git a/server/nativeapi/plugin.go b/server/nativeapi/plugin.go
+index a7d26168..a7649202 100644
+--- a/server/nativeapi/plugin.go
++++ b/server/nativeapi/plugin.go
+@@ -65,6 +65,9 @@ type PluginUpdateRequest struct {
+ 	AllowWriteAccess *bool   `json:"allowWriteAccess,omitempty"`
+ }
+ 
++// maxPluginUpdateBody leaves room for large plugin configs.
++const maxPluginUpdateBody = 1 << 20
++
+ func (api *Router) updatePlugin(w http.ResponseWriter, r *http.Request) {
+ 	id := chi.URLParam(r, "id")
+ 	ctx := r.Context()
+@@ -87,9 +90,7 @@ func (api *Router) updatePlugin(w http.ResponseWriter, r *http.Request) {
+ 
+ 	// Parse update request
+ 	var req PluginUpdateRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		log.Error(ctx, "Error decoding request", err)
+-		http.Error(w, "Invalid request body", http.StatusBadRequest)
++	if !server.DecodeJSONBody(w, r, maxPluginUpdateBody, &req) {
+ 		return
+ 	}
+ 
+diff --git a/server/nativeapi/plugin_test.go b/server/nativeapi/plugin_test.go
+index aa91a795..52934b8d 100644
+--- a/server/nativeapi/plugin_test.go
++++ b/server/nativeapi/plugin_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"errors"
+ 	"net/http"
+ 	"net/http/httptest"
++	"strings"
+ 
+ 	"github.com/navidrome/navidrome/conf"
+ 	"github.com/navidrome/navidrome/conf/configtest"
+@@ -156,6 +157,19 @@ var _ = Describe("Plugin API", func() {
+ 			})
+ 
+ 			Describe("PUT /api/plugin/{id}", func() {
++				It("rejects a body over the size limit with 413 without updating", func() {
++					body := strings.NewReader(`{"enabled":true,"pad":"` + strings.Repeat("x", maxPluginUpdateBody) + `"}`)
++					req := httptest.NewRequest(http.MethodPut, "/plugin/test-plugin-1", body)
++					req.Header.Set(consts.UIAuthorizationHeader, "Bearer "+adminToken)
++					req.Header.Set("Content-Type", "application/json")
++					w := httptest.NewRecorder()
++
++					router.ServeHTTP(w, req)
++
++					Expect(w.Code).To(Equal(http.StatusRequestEntityTooLarge))
++					Expect(mockManager.EnablePluginCalls).To(BeEmpty())
++				})
++
+ 				It("updates plugin enabled state", func() {
+ 					// Configure mock to update the repo when EnablePlugin is called
+ 					mockManager.EnablePluginFn = func(ctx context.Context, id string) error {
+diff --git a/server/nativeapi/queue.go b/server/nativeapi/queue.go
+index a7700c02..be1cded2 100644
+--- a/server/nativeapi/queue.go
++++ b/server/nativeapi/queue.go
+@@ -6,9 +6,11 @@ import (
+ 	"errors"
+ 	"net/http"
+ 
++	"github.com/navidrome/navidrome/core/playlists"
+ 	"github.com/navidrome/navidrome/log"
+ 	"github.com/navidrome/navidrome/model"
+ 	"github.com/navidrome/navidrome/model/request"
++	"github.com/navidrome/navidrome/server"
+ 	. "github.com/navidrome/navidrome/utils/gg"
+ 	"github.com/navidrome/navidrome/utils/slice"
+ )
+@@ -41,12 +43,14 @@ func retrieveExistingQueue(ctx context.Context, w http.ResponseWriter, ds model.
+ 	return existing, true
+ }
+ 
++// maxQueueBody leaves about 64 bytes per track id, with a 4 MiB floor.
++func maxQueueBody() int64 { return playlists.MaxRequestBytes(4<<20, 64) }
++
+ // decodeUpdatePayload decodes the JSON payload from the request body.
+ // Returns false if decoding fails (and sends error response), true if successful.
+ func decodeUpdatePayload(w http.ResponseWriter, r *http.Request) (*updateQueuePayload, bool) {
+ 	var payload updateQueuePayload
+-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+-		http.Error(w, err.Error(), http.StatusBadRequest)
++	if !server.DecodeJSONBody(w, r, maxQueueBody(), &payload) {
+ 		return nil, false
+ 	}
+ 	return &payload, true
+diff --git a/server/nativeapi/queue_test.go b/server/nativeapi/queue_test.go
+index 0aad0971..f6867ed0 100644
+--- a/server/nativeapi/queue_test.go
++++ b/server/nativeapi/queue_test.go
+@@ -5,7 +5,10 @@ import (
+ 	"encoding/json"
+ 	"net/http"
+ 	"net/http/httptest"
++	"strings"
+ 
++	"github.com/navidrome/navidrome/conf"
++	"github.com/navidrome/navidrome/conf/configtest"
+ 	"github.com/navidrome/navidrome/model"
+ 	"github.com/navidrome/navidrome/model/request"
+ 	"github.com/navidrome/navidrome/tests"
+@@ -29,6 +32,34 @@ var _ = Describe("Queue Endpoints", func() {
+ 		ds = &tests.MockDataStore{MockedPlayQueue: repo, MockedUser: userRepo, MockedProperty: &tests.MockedPropertyRepo{}}
+ 	})
+ 
++	DescribeTable("rejects a body over the size limit with 413 without saving",
++		func(method string, handler func(model.DataStore) http.HandlerFunc) {
++			body := `{"ids":["` + strings.Repeat("x", int(maxQueueBody())) + `"]}`
++			req := httptest.NewRequest(method, "/queue", strings.NewReader(body))
++			req = req.WithContext(request.WithUser(req.Context(), user))
++			w := httptest.NewRecorder()
++
++			handler(ds)(w, req)
++			Expect(w.Code).To(Equal(http.StatusRequestEntityTooLarge))
++			Expect(repo.Queue).To(BeNil())
++		},
++		Entry("POST", http.MethodPost, saveQueue),
++		Entry("PUT", http.MethodPut, updateQueue),
++	)
++
++	It("saves a body larger than 4 MiB when the track limit is raised", func() {
++		DeferCleanup(configtest.SetupConfig())
++		conf.Server.DevMaxPlaylistTracksPerRequest = 100_000
++		body := `{"ids":["` + strings.Repeat("x", 4<<20) + `"],"current":0}`
++		req := httptest.NewRequest(http.MethodPost, "/queue", strings.NewReader(body))
++		req = req.WithContext(request.WithUser(req.Context(), user))
++		w := httptest.NewRecorder()
++
++		saveQueue(ds)(w, req)
++		Expect(w.Code).To(Equal(http.StatusNoContent))
++		Expect(repo.Queue.Items).To(HaveLen(1))
++	})
++
+ 	Describe("POST /queue", func() {
+ 		It("saves the queue", func() {
+ 			payload := updateQueuePayload{Ids: new([]string{"s1", "s2"}), Current: new(1), Position: new(int64(10))}

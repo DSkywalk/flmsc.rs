@@ -1,0 +1,302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Mon, 21 Dec 2026 22:42:55 -0500
+Subject: [PATCH 33/51] fix(server): prefer X-Real-IP over True-Client-IP and
+ add ClientIPHeader to pin the client IP header (#6811)
+
+(cherry picked from commit 792a921acad260fa32a54584c7f0625c6777555b)
+
+Adapted to v0.63.2: validateClientIPHeader reads the global options; the socket cases are tested with the ClientIPFromXFF of chi 5.3.1.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ conf/configuration.go      | 18 ++++++++
+ conf/configuration_test.go | 22 ++++++++++
+ conf/export_test.go        |  2 +
+ server/middlewares.go      | 33 +++++++++++----
+ server/middlewares_test.go | 87 +++++++++++++++++++++++++++++++++-----
+ 5 files changed, 143 insertions(+), 19 deletions(-)
+
+diff --git a/conf/configuration.go b/conf/configuration.go
+index 0e6179c7..b2d7b0c4 100644
+--- a/conf/configuration.go
++++ b/conf/configuration.go
+@@ -22,6 +22,7 @@ import (
+ 	"github.com/navidrome/navidrome/scheduler"
+ 	"github.com/navidrome/navidrome/utils/run"
+ 	"github.com/spf13/viper"
++	"golang.org/x/net/http/httpguts"
+ )
+ 
+ type configOptions struct {
+@@ -103,6 +104,7 @@ type configOptions struct {
+ 	AuthWindowLength                time.Duration
+ 	PasswordEncryptionKey           string
+ 	ExtAuth                         extAuthOptions
++	ClientIPHeader                  string
+ 	Plugins                         pluginsOptions
+ 	HTTPHeaders                     httpHeaderOptions   `json:",omitzero"`
+ 	Prometheus                      prometheusOptions   `json:",omitzero"`
+@@ -398,6 +400,7 @@ func Load(noConfigDump bool) {
+ 		validatePurgeMissingOption,
+ 		validateMaxImageUploadSize,
+ 		validateURL("ExtAuth.LogoutURL", Server.ExtAuth.LogoutURL),
++		validateClientIPHeader,
+ 	)
+ 	if err != nil {
+ 		logFatal(err)
+@@ -668,6 +671,20 @@ func validateSchedule(schedule, field string) (string, error) {
+ 	return schedule, nil
+ }
+ 
++// validateClientIPHeader rejects a ClientIPHeader that is not a valid HTTP header name, and warns when it has no effect.
++func validateClientIPHeader() error {
++	if Server.ClientIPHeader == "" {
++		return nil
++	}
++	if !httpguts.ValidHeaderFieldName(Server.ClientIPHeader) {
++		return fmt.Errorf("invalid ClientIPHeader %q: not a valid HTTP header name", Server.ClientIPHeader)
++	}
++	if Server.ExtAuth.TrustedSources == "" {
++		log.Warn("ClientIPHeader has no effect without ExtAuth.TrustedSources", "header", Server.ClientIPHeader)
++	}
++	return nil
++}
++
+ // validateURL checks if the provided URL is valid and has either http or https scheme.
+ // It returns a function that can be used as a hook to validate URLs in the config.
+ func validateURL(optionName, optionURL string) func() error {
+@@ -808,6 +825,7 @@ func setViperDefaults() {
+ 	viper.SetDefault("extauth.userheader", "Remote-User")
+ 	viper.SetDefault("extauth.trustedsources", "")
+ 	viper.SetDefault("extauth.logouturl", "")
++	viper.SetDefault("clientipheader", "")
+ 	viper.SetDefault("prometheus.enabled", false)
+ 	viper.SetDefault("prometheus.metricspath", consts.PrometheusDefaultPath)
+ 	viper.SetDefault("prometheus.password", "")
+diff --git a/conf/configuration_test.go b/conf/configuration_test.go
+index b9470ecf..c4d5705f 100644
+--- a/conf/configuration_test.go
++++ b/conf/configuration_test.go
+@@ -102,6 +102,28 @@ var _ = Describe("Configuration", func() {
+ 		})
+ 	})
+ 
++	Describe("ValidateClientIPHeader", func() {
++		DescribeTable("accepts",
++			func(name string) {
++				conf.Server.ClientIPHeader = name
++				Expect(conf.ValidateClientIPHeader()).To(Succeed())
++			},
++			Entry("a standard header", "X-Real-IP"),
++			Entry("a custom header", "CF-Connecting-IP"),
++			Entry("empty (optional config)", ""),
++		)
++
++		DescribeTable("rejects",
++			func(name string) {
++				conf.Server.ClientIPHeader = name
++				Expect(conf.ValidateClientIPHeader()).To(MatchError(ContainSubstring("invalid ClientIPHeader")))
++			},
++			Entry("a space", "X Real IP"),
++			Entry("a colon", "X-Real-IP:"),
++			Entry("a newline", "X-Real-IP\nX-Evil"),
++		)
++	})
++
+ 	DescribeTable("NormalizeSearchBackend",
+ 		func(input, expected string) {
+ 			Expect(conf.NormalizeSearchBackend(input)).To(Equal(expected))
+diff --git a/conf/export_test.go b/conf/export_test.go
+index acebca55..03dca098 100644
+--- a/conf/export_test.go
++++ b/conf/export_test.go
+@@ -10,6 +10,8 @@ var ParseLanguages = parseLanguages
+ 
+ var ValidateURL = validateURL
+ 
++var ValidateClientIPHeader = validateClientIPHeader
++
+ var NormalizeSearchBackend = normalizeSearchBackend
+ 
+ var ToPascalCase = toPascalCase
+diff --git a/server/middlewares.go b/server/middlewares.go
+index c94f8138..08fcfd0a 100644
+--- a/server/middlewares.go
++++ b/server/middlewares.go
+@@ -175,20 +175,16 @@ func clientUniqueIDMiddleware(next http.Handler) http.Handler {
+ // a client cannot pick its own identity and evade controls keyed on it. The peer address is kept
+ // in the context as request.ReverseProxyIp.
+ func realIPMiddleware(next http.Handler) http.Handler {
+-	trusted := conf.Server.ExtAuth.TrustedSources
++	cfg := conf.Server
++	trusted := cfg.ExtAuth.TrustedSources
+ 	fromPeer := middleware.ClientIPFromRemoteAddr(next)
+ 	if trusted == "" {
+ 		return fromPeer
+ 	}
+ 
+-	// Last match wins, so the trusted-list-checked X-Forwarded-For beats X-Real-IP and
+-	// True-Client-IP, which proxies such as Caddy pass through from the client unchanged.
+-	fromProxy := chi.Chain(
+-		middleware.ClientIPFromRemoteAddr,
+-		middleware.ClientIPFromHeader("X-Real-IP"),
+-		middleware.ClientIPFromHeader("True-Client-IP"),
+-		middleware.ClientIPFromXFF(trustedProxyPrefixes(trusted)...),
+-	).Handler(mirrorClientIP(next))
++	xff := middleware.ClientIPFromXFF(trustedProxyPrefixes(trusted)...)
++	resolvers := append(chi.Middlewares{middleware.ClientIPFromRemoteAddr}, clientIPResolvers(cfg.ClientIPHeader, xff)...)
++	fromProxy := resolvers.Handler(mirrorClientIP(next))
+ 
+ 	dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		if validateIPAgainstList(r.RemoteAddr, trusted) {
+@@ -201,6 +197,24 @@ func realIPMiddleware(next http.Handler) http.Handler {
+ 	return reqToCtx(request.ReverseProxyIp, func(r *http.Request) any { return r.RemoteAddr })(dispatch)
+ }
+ 
++// clientIPResolvers returns the resolvers that override the peer address with a trusted proxy's header.
++// A pinned header is the only one read, as the client controls every header the proxy does not set.
++func clientIPResolvers(header string, xff func(http.Handler) http.Handler) chi.Middlewares {
++	switch {
++	case header == "":
++		// Last match wins: X-Forwarded-For beats all, and X-Real-IP (often the only one nginx sets) beats True-Client-IP.
++		return chi.Middlewares{
++			middleware.ClientIPFromHeader("True-Client-IP"),
++			middleware.ClientIPFromHeader("X-Real-IP"),
++			xff,
++		}
++	case http.CanonicalHeaderKey(header) == xForwardedFor:
++		return chi.Middlewares{xff}
++	default:
++		return chi.Middlewares{middleware.ClientIPFromHeader(header)}
++	}
++}
++
+ // mirrorClientIP copies the resolved client IP into RemoteAddr when it differs from the peer.
+ func mirrorClientIP(next http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+@@ -286,6 +300,7 @@ func serverAddressMiddleware(h http.Handler) http.Handler {
+ 
+ // Define constants for the X-Forwarded-* header keys.
+ var (
++	xForwardedFor    = http.CanonicalHeaderKey("X-Forwarded-For")
+ 	xForwardedHost   = http.CanonicalHeaderKey("X-Forwarded-Host")
+ 	xForwardedProto  = http.CanonicalHeaderKey("X-Forwarded-Proto")
+ 	xForwardedScheme = http.CanonicalHeaderKey("X-Forwarded-Scheme")
+diff --git a/server/middlewares_test.go b/server/middlewares_test.go
+index b3b1791b..cf968985 100644
+--- a/server/middlewares_test.go
++++ b/server/middlewares_test.go
+@@ -454,12 +454,16 @@ var _ = Describe("middlewares", func() {
+ 				call("10.0.0.1:1234", map[string]string{"X-Real-IP": "203.0.113.6"})
+ 				Expect(resolved).To(Equal("203.0.113.6"))
+ 			})
+-			It("prefers True-Client-IP over X-Real-IP when there is no X-Forwarded-For", func() {
++			It("honours True-Client-IP from a trusted proxy", func() {
++				call("10.0.0.1:1234", map[string]string{"True-Client-IP": "203.0.113.7"})
++				Expect(resolved).To(Equal("203.0.113.7"))
++			})
++			It("prefers X-Real-IP over True-Client-IP when there is no X-Forwarded-For", func() {
+ 				call("10.0.0.1:1234", map[string]string{
+ 					"X-Real-IP":      "203.0.113.6",
+ 					"True-Client-IP": "203.0.113.7",
+ 				})
+-				Expect(resolved).To(Equal("203.0.113.7"))
++				Expect(resolved).To(Equal("203.0.113.6"))
+ 			})
+ 			It("prefers X-Forwarded-For over X-Real-IP and True-Client-IP", func() {
+ 				call("10.0.0.1:1234", map[string]string{
+@@ -479,6 +483,69 @@ var _ = Describe("middlewares", func() {
+ 				Expect(proxyIP).To(Equal("10.0.0.1:1234"))
+ 			})
+ 		})
++
++		Context("with a pinned ClientIPHeader", func() {
++			pin := func(header string) {
++				conf.Server.ExtAuth.TrustedSources = "10.0.0.0/8"
++				conf.Server.ClientIPHeader = header
++			}
++			allHeaders := map[string]string{
++				"X-Forwarded-For":  "203.0.113.5",
++				"X-Real-IP":        "203.0.113.6",
++				"True-Client-IP":   "203.0.113.7",
++				"CF-Connecting-IP": "203.0.113.8",
++			}
++
++			DescribeTable("reads only the pinned header",
++				func(header, expected string) {
++					pin(header)
++					call("10.0.0.1:1234", allHeaders)
++					Expect(resolved).To(Equal(expected))
++				},
++				Entry("True-Client-IP", "True-Client-IP", "203.0.113.7"),
++				Entry("X-Real-IP", "X-Real-IP", "203.0.113.6"),
++				Entry("a custom header", "CF-Connecting-IP", "203.0.113.8"),
++				Entry("X-Forwarded-For", "X-Forwarded-For", "203.0.113.5"),
++			)
++			DescribeTable("uses the peer address, not another header, when the pinned header is unusable",
++				func(headers map[string]string) {
++					pin("True-Client-IP")
++					call("10.0.0.1:1234", headers)
++					Expect(resolved).To(Equal("10.0.0.1"))
++				},
++				Entry("missing", map[string]string{"X-Real-IP": "198.51.100.1", "X-Forwarded-For": "198.51.100.2"}),
++				Entry("not an IP", map[string]string{"True-Client-IP": "bogus", "X-Real-IP": "198.51.100.1"}),
++			)
++			It("walks a pinned X-Forwarded-For chain, named in any case, to the rightmost untrusted hop", func() {
++				pin("x-forwarded-for")
++				call("10.0.0.1:1234", map[string]string{"X-Forwarded-For": "198.51.100.66, 203.0.113.5, 10.0.0.2"})
++				Expect(resolved).To(Equal("203.0.113.5"))
++			})
++			It("ignores the pinned header when the peer is not a trusted proxy", func() {
++				pin("True-Client-IP")
++				call("198.51.100.9:1234", map[string]string{"True-Client-IP": "203.0.113.7"})
++				Expect(resolved).To(Equal("198.51.100.9"))
++			})
++			It("ignores the pinned header when no trusted sources are set", func() {
++				conf.Server.ClientIPHeader = "True-Client-IP"
++				call("10.0.0.1:1234", map[string]string{"True-Client-IP": "203.0.113.7"})
++				Expect(resolved).To(Equal("10.0.0.1"))
++			})
++		})
++
++		Context("with a trusted proxy on a unix socket", func() {
++			DescribeTable("uses the forwarded client IP when the peer is the socket",
++				func(trusted string) {
++					conf.Server.Address = "unix:/tmp/navidrome-test"
++					conf.Server.ExtAuth.TrustedSources = trusted
++					call("@", map[string]string{"X-Forwarded-For": "203.0.113.5"})
++					Expect(resolved).To(Equal("203.0.113.5"))
++					Expect(remoteAddr).To(Equal("203.0.113.5"))
++				},
++				Entry("socket only", "@"),
++				Entry("socket and a CIDR", "@,10.0.0.0/8"),
++			)
++		})
+ 	})
+ 
+ 	Describe("ClientIPRateLimiter", func() {
+@@ -520,15 +587,15 @@ var _ = Describe("middlewares", func() {
+ 				Expect(attempt("10.0.0.1:4", "X-Forwarded-For", "203.0.113.2")).To(Equal(http.StatusOK))
+ 			})
+ 
+-			DescribeTable("keeps one bucket per client when X-Real-IP or True-Client-IP is rotated",
+-				func(header string) {
+-					xff := "X-Forwarded-For"
+-					Expect(attempt("10.0.0.1:1", xff, "203.0.113.1", header, "198.51.100.1")).To(Equal(http.StatusOK))
+-					Expect(attempt("10.0.0.1:2", xff, "203.0.113.1", header, "198.51.100.2")).To(Equal(http.StatusOK))
+-					Expect(attempt("10.0.0.1:3", xff, "203.0.113.1", header, "198.51.100.3")).To(Equal(http.StatusTooManyRequests))
++			DescribeTable("keeps one bucket per client when a lower-precedence header is rotated",
++				func(proxySet, rotated string) {
++					Expect(attempt("10.0.0.1:1", proxySet, "203.0.113.1", rotated, "198.51.100.1")).To(Equal(http.StatusOK))
++					Expect(attempt("10.0.0.1:2", proxySet, "203.0.113.1", rotated, "198.51.100.2")).To(Equal(http.StatusOK))
++					Expect(attempt("10.0.0.1:3", proxySet, "203.0.113.1", rotated, "198.51.100.3")).To(Equal(http.StatusTooManyRequests))
+ 				},
+-				Entry("X-Real-IP", "X-Real-IP"),
+-				Entry("True-Client-IP", "True-Client-IP"),
++				Entry("X-Real-IP behind X-Forwarded-For", "X-Forwarded-For", "X-Real-IP"),
++				Entry("True-Client-IP behind X-Forwarded-For", "X-Forwarded-For", "True-Client-IP"),
++				Entry("True-Client-IP behind X-Real-IP", "X-Real-IP", "True-Client-IP"),
+ 			)
+ 		})
+ 	})

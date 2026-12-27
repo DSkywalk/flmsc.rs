@@ -17,6 +17,9 @@ struct Inner {
     waiting: Mutex<Vec<Command>>,
     wake: Condvar,
     window: Mutex<Option<egui::Context>>,
+    /// The thread that waits without a window.
+    #[cfg(windows)]
+    sleeper: Mutex<Option<super::messages::Sleeper>>,
 }
 
 /// Queue of orders, shared by everything that can send them.
@@ -30,6 +33,10 @@ impl Commands {
     pub fn send(&self, command: Command) {
         self.inner.waiting.lock().unwrap().push(command);
         self.inner.wake.notify_all();
+        #[cfg(windows)]
+        if let Some(sleeper) = *self.inner.sleeper.lock().unwrap() {
+            sleeper.wake();
+        }
         self.repaint();
     }
 
@@ -51,6 +58,23 @@ impl Commands {
     }
 
     /// Waits until there is some order; used while there is no window.
+    #[cfg(windows)]
+    pub fn wait(&self) -> Vec<Command> {
+        *self.inner.sleeper.lock().unwrap() = Some(super::messages::Sleeper::current());
+        let orders = loop {
+            let orders = self.take();
+            if !orders.is_empty() {
+                break orders;
+            }
+            // The icon next to the clock and the media keys go on working.
+            super::messages::attend_next();
+        };
+        *self.inner.sleeper.lock().unwrap() = None;
+        orders
+    }
+
+    /// Waits until there is some order; used while there is no window.
+    #[cfg(not(windows))]
     pub fn wait(&self) -> Vec<Command> {
         let waiting = self.inner.waiting.lock().unwrap();
         let mut waiting = self.inner.wake.wait_while(waiting, |list| list.is_empty()).unwrap();

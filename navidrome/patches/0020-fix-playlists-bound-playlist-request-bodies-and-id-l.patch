@@ -1,0 +1,627 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Wed, 18 Nov 2026 13:55:16 -0500
+Subject: [PATCH 20/51] fix(playlists): bound playlist request bodies and id
+ lists (#6505)
+
+(cherry picked from commit 90ae2b6640b04b4d36d9a30d91f5687f953bd3cc)
+
+Adapted to v0.63.2: the test repositories follow the interfaces of this version.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ conf/configuration.go              |   2 +
+ core/playlists/import.go           |   8 +-
+ core/playlists/import_test.go      |  22 ++--
+ core/playlists/playlists.go        |  12 ++
+ server/nativeapi/native_api.go     |   8 +-
+ server/nativeapi/playlists.go      |  31 ++++-
+ server/nativeapi/playlists_test.go | 191 ++++++++++++++++++++++++++++-
+ server/subsonic/playlists.go       |  14 +++
+ server/subsonic/playlists_test.go  |  56 +++++++++
+ 9 files changed, 322 insertions(+), 22 deletions(-)
+
+diff --git a/conf/configuration.go b/conf/configuration.go
+index 95edd543..0e6179c7 100644
+--- a/conf/configuration.go
++++ b/conf/configuration.go
+@@ -133,6 +133,7 @@ type configOptions struct {
+ 	DevUIShowConfig                   bool
+ 	DevNewEventStream                 bool
+ 	DevOffsetOptimize                 int
++	DevMaxPlaylistTracksPerRequest    int
+ 	DevArtworkMaxRequests             int
+ 	DevArtworkThrottleBacklogLimit    int
+ 	DevArtworkThrottleBacklogTimeout  time.Duration
+@@ -877,6 +878,7 @@ func setViperDefaults() {
+ 	viper.SetDefault("devuishowconfig", true)
+ 	viper.SetDefault("devneweventstream", true)
+ 	viper.SetDefault("devoffsetoptimize", 50000)
++	viper.SetDefault("devmaxplaylisttracksperrequest", 50000)
+ 	viper.SetDefault("devartworkmaxrequests", max(2, runtime.NumCPU()/2))
+ 	viper.SetDefault("devartworkthrottlebackloglimit", consts.RequestThrottleBacklogLimit)
+ 	viper.SetDefault("devartworkthrottlebacklogtimeout", consts.RequestThrottleBacklogTimeout)
+diff --git a/core/playlists/import.go b/core/playlists/import.go
+index 1bfdfbb8..8f2ffa62 100644
+--- a/core/playlists/import.go
++++ b/core/playlists/import.go
+@@ -110,10 +110,7 @@ func (s *playlists) importFromFolder(ctx context.Context, folder *model.Folder,
+ // noEntryLimit is passed to parseM3U for on-disk playlists.
+ const noEntryLimit = 0
+ 
+-// MaxImportM3UEntries caps uploads only: on-disk playlists in the scanner can legitimately be larger.
+-const MaxImportM3UEntries = 50_000
+-
+-// ErrTooManyEntries is returned by ImportM3U when the playlist has more than MaxImportM3UEntries entries.
++// ErrTooManyEntries is returned by ImportM3U when the playlist has more than MaxTracksPerRequest entries.
+ var ErrTooManyEntries = errors.New("playlist has too many entries")
+ 
+ // importM3USlot runs one upload import at a time, so concurrent uploads cannot stack their memory use.
+@@ -147,7 +144,8 @@ func (s *playlists) ImportM3U(ctx context.Context, reader io.Reader) (*model.Pla
+ 		Sync:    false,
+ 	}
+ 	body := &errReader{r: reader}
+-	err := s.parseM3U(ctx, pls, nil, body, MaxImportM3UEntries)
++	// Uploads only: on-disk playlists in the scanner can legitimately be larger.
++	err := s.parseM3U(ctx, pls, nil, body, MaxTracksPerRequest())
+ 	if err == nil {
+ 		err = body.err
+ 	}
+diff --git a/core/playlists/import_test.go b/core/playlists/import_test.go
+index 1f6cf7c6..bb3a1a72 100644
+--- a/core/playlists/import_test.go
++++ b/core/playlists/import_test.go
+@@ -867,32 +867,40 @@ var _ = Describe("Playlists - Import", func() {
+ 			}
+ 			BeforeEach(func() {
+ 				repo.data = []string{"tests/test.mp3"}
++				conf.Server.DevMaxPlaylistTracksPerRequest = 3
+ 			})
+ 
+-			It("imports a playlist with exactly the maximum number of entries, duplicates included", func() {
+-				pls, err := ps.ImportM3U(ctx, strings.NewReader(repeat(playlists.MaxImportM3UEntries)))
++			It("imports a playlist with exactly DevMaxPlaylistTracksPerRequest entries, duplicates included", func() {
++				pls, err := ps.ImportM3U(ctx, strings.NewReader(repeat(3)))
+ 				Expect(err).ToNot(HaveOccurred())
+-				Expect(pls.Tracks).To(HaveLen(playlists.MaxImportM3UEntries))
++				Expect(pls.Tracks).To(HaveLen(3))
+ 			})
+ 
+-			It("rejects a playlist over the maximum without saving it", func() {
+-				_, err := ps.ImportM3U(ctx, strings.NewReader(repeat(playlists.MaxImportM3UEntries+1)))
++			It("rejects a playlist over the limit without saving it", func() {
++				_, err := ps.ImportM3U(ctx, strings.NewReader(repeat(4)))
+ 				Expect(err).To(MatchError(playlists.ErrTooManyEntries))
+ 				Expect(mockPlsRepo.Last).To(BeNil())
+ 			})
+ 
++			It("imports any number of entries when the limit is 0", func() {
++				conf.Server.DevMaxPlaylistTracksPerRequest = 0
++				pls, err := ps.ImportM3U(ctx, strings.NewReader(repeat(4)))
++				Expect(err).ToNot(HaveOccurred())
++				Expect(pls.Tracks).To(HaveLen(4))
++			})
++
+ 			It("does not cap playlists imported from disk", func() {
+ 				tmpDir := GinkgoT().TempDir()
+ 				libDir := filepath.Join(tmpDir, "music")
+ 				Expect(os.Mkdir(libDir, 0755)).To(Succeed())
+ 				mockLibRepo.SetData([]model.Library{{ID: 1, Path: libDir}})
+ 				plsFile := filepath.Join(tmpDir, "big.m3u")
+-				content := strings.Repeat(libDir+"/tests/test.mp3\n", playlists.MaxImportM3UEntries+1)
++				content := strings.Repeat(libDir+"/tests/test.mp3\n", 4)
+ 				Expect(os.WriteFile(plsFile, []byte(content), 0600)).To(Succeed())
+ 
+ 				pls, err := ps.ImportFile(ctx, plsFile, false)
+ 				Expect(err).ToNot(HaveOccurred())
+-				Expect(pls.Tracks).To(HaveLen(playlists.MaxImportM3UEntries + 1))
++				Expect(pls.Tracks).To(HaveLen(4))
+ 			})
+ 		})
+ 
+diff --git a/core/playlists/playlists.go b/core/playlists/playlists.go
+index 3da24706..286bb332 100644
+--- a/core/playlists/playlists.go
++++ b/core/playlists/playlists.go
+@@ -17,6 +17,18 @@ import (
+ 	"github.com/navidrome/navidrome/model/request"
+ )
+ 
++// MaxTracksPerRequest is how many tracks one API request may add or set; 0 means no limit.
++// Native album, artist and disc ids are not counted: their expansion is bounded by the library size.
++func MaxTracksPerRequest() int {
++	return max(conf.Server.DevMaxPlaylistTracksPerRequest, 0)
++}
++
++// TooManyTracks reports whether n tracks exceed MaxTracksPerRequest.
++func TooManyTracks(n int) bool {
++	limit := MaxTracksPerRequest()
++	return limit > 0 && n > limit
++}
++
+ type Playlists interface {
+ 	// Reads
+ 	GetAll(ctx context.Context, options ...model.QueryOptions) (model.Playlists, error)
+diff --git a/server/nativeapi/native_api.go b/server/nativeapi/native_api.go
+index 0236c326..683e4c59 100644
+--- a/server/nativeapi/native_api.go
++++ b/server/nativeapi/native_api.go
+@@ -2,6 +2,7 @@ package nativeapi
+ 
+ import (
+ 	"context"
++	"mime"
+ 	"net/http"
+ 	"strconv"
+ 	"time"
+@@ -126,9 +127,10 @@ func (api *Router) addPlaylistRoute(r chi.Router) {
+ 
+ 	r.Route("/playlist", func(r chi.Router) {
+ 		r.Get("/", rest.GetAll(constructor))
++		createJSON := limitPlaylistJSON(rest.Post(constructor))
+ 		r.Post("/", func(w http.ResponseWriter, r *http.Request) {
+-			if r.Header.Get("Content-type") == "application/json" {
+-				rest.Post(constructor)(w, r)
++			if mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mediaType == "application/json" {
++				createJSON.ServeHTTP(w, r)
+ 				return
+ 			}
+ 			createPlaylistFromM3U(api.playlists)(w, r)
+@@ -137,7 +139,7 @@ func (api *Router) addPlaylistRoute(r chi.Router) {
+ 		r.Route("/{id}", func(r chi.Router) {
+ 			r.Use(server.URLParamsMiddleware)
+ 			r.Get("/", rest.Get(constructor))
+-			r.Put("/", rest.Put(constructor))
++			r.With(limitPlaylistJSON).Put("/", rest.Put(constructor))
+ 			r.Delete("/", rest.Delete(constructor))
+ 			r.Post("/image", uploadPlaylistImage(api.playlists))
+ 			r.Delete("/image", deletePlaylistImage(api.playlists))
+diff --git a/server/nativeapi/playlists.go b/server/nativeapi/playlists.go
+index e2d64f3f..4914f9f6 100644
+--- a/server/nativeapi/playlists.go
++++ b/server/nativeapi/playlists.go
+@@ -1,6 +1,7 @@
+ package nativeapi
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
+@@ -33,6 +34,25 @@ func writePlaylistError(w http.ResponseWriter, err error, defaultStatus int) {
+ 	}
+ }
+ 
++// maxPlaylistJSONBody fits the default track limit's ids (about 1.3 MiB) with room to spare.
++const maxPlaylistJSONBody = 4 << 20
++
++// maxContainerIDs keeps album, artist and disc lists under SQLite's variable and expression-depth limits.
++const maxContainerIDs = 500
++
++// limitPlaylistJSON buffers the body so an oversized one is a 413: deluan/rest answers any read error with 422.
++func limitPlaylistJSON(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPlaylistJSONBody))
++		if err != nil {
++			writePlaylistError(w, err, http.StatusBadRequest)
++			return
++		}
++		r.Body = io.NopCloser(bytes.NewReader(body))
++		next.ServeHTTP(w, r)
++	})
++}
++
+ type restHandler = func(rest.RepositoryConstructor, ...rest.Logger) http.HandlerFunc
+ 
+ func playlistTracksHandler(pls playlists.Playlists, handler restHandler, refreshSmartPlaylist func(*http.Request) bool) http.HandlerFunc {
+@@ -64,7 +84,7 @@ func getPlaylistTrack(pls playlists.Playlists) http.HandlerFunc {
+ 	return playlistTracksHandler(pls, rest.Get, func(*http.Request) bool { return true })
+ }
+ 
+-// maxM3UUploadSize fits playlists.MaxImportM3UEntries entries with long paths and #EXTINF lines.
++// maxM3UUploadSize fits the default track limit's entries with long paths and #EXTINF lines.
+ const maxM3UUploadSize = 32 << 20
+ 
+ func createPlaylistFromM3U(pls playlists.Playlists) http.HandlerFunc {
+@@ -148,9 +168,14 @@ func addToPlaylist(pls playlists.Playlists) http.HandlerFunc {
+ 		p := req.Params(r)
+ 		playlistId, _ := p.String(":playlistId")
+ 		var payload addTracksPayload
+-		err := json.NewDecoder(r.Body).Decode(&payload)
++		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxPlaylistJSONBody)).Decode(&payload)
+ 		if err != nil {
+-			http.Error(w, err.Error(), http.StatusBadRequest)
++			writePlaylistError(w, err, http.StatusBadRequest)
++			return
++		}
++		if playlists.TooManyTracks(len(payload.Ids)) ||
++			len(payload.AlbumIds)+len(payload.ArtistIds)+len(payload.Discs) > maxContainerIDs {
++			writePlaylistError(w, playlists.ErrTooManyEntries, http.StatusBadRequest)
+ 			return
+ 		}
+ 		count, c := 0, 0
+diff --git a/server/nativeapi/playlists_test.go b/server/nativeapi/playlists_test.go
+index c79f7bb8..b3f9b002 100644
+--- a/server/nativeapi/playlists_test.go
++++ b/server/nativeapi/playlists_test.go
+@@ -1,12 +1,15 @@
+ package nativeapi
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
+ 	"io"
++	"mime/multipart"
+ 	"net/http"
+ 	"net/http/httptest"
++	"path/filepath"
+ 	"strings"
+ 	"time"
+ 
+@@ -82,7 +85,7 @@ var _ = Describe("Playlist Tracks Endpoint", func() {
+ 		conf.Server.EnableSharing = false
+ 		conf.Server.SessionTimeout = time.Minute
+ 
+-		plsSvc = &mockPlaylistsService{}
++		plsSvc = &mockPlaylistsService{repo: &mockPlaylistRestRepo{}}
+ 		userRepo = tests.CreateMockUserRepo()
+ 
+ 		ds := &tests.MockDataStore{
+@@ -107,8 +110,11 @@ var _ = Describe("Playlist Tracks Endpoint", func() {
+ 		w = httptest.NewRecorder()
+ 	})
+ 
+-	createAuthenticatedRequest := func(method, path string) *http.Request {
+-		req := httptest.NewRequest(method, path, nil)
++	createAuthenticatedRequestWithBody := func(method, path string, body io.Reader) *http.Request {
++		req := httptest.NewRequest(method, path, body)
++		if body != nil {
++			req.Header.Set("Content-Type", "application/json")
++		}
+ 		testUser := model.User{ID: "user-1", UserName: "testuser"}
+ 		token, err := auth.CreateToken(&testUser)
+ 		Expect(err).ToNot(HaveOccurred())
+@@ -116,6 +122,115 @@ var _ = Describe("Playlist Tracks Endpoint", func() {
+ 		return req
+ 	}
+ 
++	createAuthenticatedRequest := func(method, path string) *http.Request {
++		return createAuthenticatedRequestWithBody(method, path, nil)
++	}
++
++	jsonBody := func(v any) io.Reader {
++		b, err := json.Marshal(v)
++		Expect(err).ToNot(HaveOccurred())
++		return bytes.NewReader(b)
++	}
++
++	Describe("POST /playlist/{playlistId}/tracks", func() {
++		DescribeTable("adds ids up to DevMaxPlaylistTracksPerRequest",
++			func(limit, sent int) {
++				conf.Server.DevMaxPlaylistTracksPerRequest = limit
++				ids := make([]string, sent)
++				for i := range ids {
++					ids[i] = fmt.Sprintf("%022d", i)
++				}
++				req := createAuthenticatedRequestWithBody("POST", "/playlist/pls-1/tracks", jsonBody(map[string]any{"ids": ids}))
++				router.ServeHTTP(w, req)
++
++				Expect(w.Code).To(Equal(http.StatusOK))
++				Expect(plsSvc.addedIds).To(HaveLen(sent))
++			},
++			Entry("exactly the limit", 5, 5),
++			Entry("any number when the limit is 0", 0, 6),
++		)
++
++		DescribeTable("rejects oversized requests with 413 without adding anything",
++			func(payload func() any) {
++				req := createAuthenticatedRequestWithBody("POST", "/playlist/pls-1/tracks", jsonBody(payload()))
++				router.ServeHTTP(w, req)
++
++				Expect(w.Code).To(Equal(http.StatusRequestEntityTooLarge))
++				Expect(plsSvc.addCalls).To(BeZero())
++			},
++			Entry("more than DevMaxPlaylistTracksPerRequest ids", func() any {
++				conf.Server.DevMaxPlaylistTracksPerRequest = 5
++				return map[string]any{"ids": make([]string, 6)}
++			}),
++			Entry("too many album ids", func() any {
++				return map[string]any{"albumIds": make([]string, maxContainerIDs+1)}
++			}),
++			Entry("too many album, artist and disc ids combined", func() any {
++				return map[string]any{
++					"albumIds":  make([]string, maxContainerIDs/2),
++					"artistIds": make([]string, maxContainerIDs/2),
++					"discs":     []model.DiscID{{AlbumID: "al-1", DiscNumber: 1}},
++				}
++			}),
++			Entry("a body over the size limit", func() any {
++				return map[string]any{"ids": []string{strings.Repeat("x", maxPlaylistJSONBody)}}
++			}),
++		)
++	})
++
++	Describe("POST /playlist", func() {
++		It("treats JSON with a charset as JSON, not as an M3U upload", func() {
++			plsSvc.importM3UFn = func(context.Context, io.Reader) (*model.Playlist, error) { return &model.Playlist{}, nil }
++			req := createAuthenticatedRequestWithBody("POST", "/playlist", jsonBody(map[string]any{"name": "Mix"}))
++			req.Header.Set("Content-Type", "application/json; charset=utf-8")
++			router.ServeHTTP(w, req)
++
++			Expect(w.Code).To(Equal(http.StatusOK))
++			Expect(plsSvc.repo.(*mockPlaylistRestRepo).saved).To(HaveExactElements(HaveField("Name", "Mix")))
++		})
++
++		It("rejects a JSON body over the size limit with 413", func() {
++			body := jsonBody(map[string]any{"name": strings.Repeat("x", maxPlaylistJSONBody)})
++			req := createAuthenticatedRequestWithBody("POST", "/playlist", body)
++			router.ServeHTTP(w, req)
++
++			Expect(w.Code).To(Equal(http.StatusRequestEntityTooLarge))
++			Expect(plsSvc.repo.(*mockPlaylistRestRepo).saved).To(BeEmpty())
++		})
++	})
++
++	Describe("PUT /playlist/{id}", func() {
++		It("rejects a JSON body over the size limit with 413", func() {
++			body := jsonBody(map[string]any{"comment": strings.Repeat("x", maxPlaylistJSONBody)})
++			req := createAuthenticatedRequestWithBody("PUT", "/playlist/pls-1", body)
++			router.ServeHTTP(w, req)
++
++			Expect(w.Code).To(Equal(http.StatusRequestEntityTooLarge))
++			Expect(plsSvc.repo.(*mockPlaylistRestRepo).updated).To(BeZero())
++		})
++	})
++
++	Describe("POST /playlist/{id}/image", func() {
++		It("still reads uploads larger than the playlist JSON limit", func() {
++			var buf bytes.Buffer
++			mw := multipart.NewWriter(&buf)
++			part, err := mw.CreateFormFile("image", "cover.png")
++			Expect(err).ToNot(HaveOccurred())
++			_, err = part.Write(bytes.Repeat([]byte{0}, maxPlaylistJSONBody+1))
++			Expect(err).ToNot(HaveOccurred())
++			Expect(mw.Close()).To(Succeed())
++
++			req := createAuthenticatedRequestWithBody("POST", "/playlist/pls-1/image", &buf)
++			req.Header.Set("Content-Type", mw.FormDataContentType())
++			conf.Server.EnableArtworkUpload = true
++			router.ServeHTTP(w, req)
++
++			// Reaches image decoding: the zero bytes are not an image.
++			Expect(w.Code).To(Equal(http.StatusBadRequest))
++			Expect(w.Body.String()).To(ContainSubstring("invalid image file"))
++		})
++	})
++
+ 	Describe("GET /playlist/{playlistId}/tracks", func() {
+ 		It("returns 404 when playlist does not exist", func() {
+ 			req := createAuthenticatedRequest("GET", "/playlist/non-existent/tracks")
+@@ -239,7 +354,7 @@ var _ = Describe("createPlaylistFromM3U", func() {
+ 		w := upload(&mockPlaylistsService{importM3UFn: drainingImport}, strings.NewReader("/music/song.mp3\n"))
+ 
+ 		Expect(w.Code).To(Equal(http.StatusCreated))
+-		Expect(w.Body.String()).To(ContainSubstring("/music/song.mp3"))
++		Expect(w.Body.String()).To(ContainSubstring(filepath.FromSlash("/music/song.mp3")))
+ 	})
+ 
+ 	It("rejects a body larger than the upload limit", func() {
+@@ -297,8 +412,11 @@ func (m *mockPlaylistTrackRepo) Read(id string) (any, error) {
+ 
+ type mockPlaylistsService struct {
+ 	playlists.Playlists
++	repo          rest.Repository
+ 	tracksRepo    rest.Repository
+ 	playlist      *model.Playlist
++	addCalls      int
++	addedIds      []string
+ 	removeImageFn func(ctx context.Context, id string) error
+ 	setImageFn    func(ctx context.Context, id string, reader io.Reader, ext string) error
+ 	importM3UFn   func(ctx context.Context, reader io.Reader) (*model.Playlist, error)
+@@ -332,3 +450,68 @@ func (m *mockPlaylistsService) GetWithTracks(_ context.Context, _ string) (*mode
+ func (m *mockPlaylistsService) TracksRepository(_ context.Context, _ string, _ bool) rest.Repository {
+ 	return m.tracksRepo
+ }
++
++func (m *mockPlaylistsService) NewRepository(context.Context) rest.Repository {
++	return m.repo
++}
++
++func (m *mockPlaylistsService) AddTracks(_ context.Context, _ string, ids []string) (int, error) {
++	m.addCalls++
++	m.addedIds = append(m.addedIds, ids...)
++	return len(ids), nil
++}
++
++func (m *mockPlaylistsService) AddAlbums(_ context.Context, _ string, ids []string) (int, error) {
++	m.addCalls++
++	return len(ids), nil
++}
++
++func (m *mockPlaylistsService) AddArtists(_ context.Context, _ string, ids []string) (int, error) {
++	m.addCalls++
++	return len(ids), nil
++}
++
++func (m *mockPlaylistsService) AddDiscs(_ context.Context, _ string, discs []model.DiscID) (int, error) {
++	m.addCalls++
++	return len(discs), nil
++}
++
++// mockPlaylistRestRepo records what rest.Post and rest.Put hand to the playlist repository.
++type mockPlaylistRestRepo struct {
++	saved   []model.Playlist
++	updated int
++}
++
++func (m *mockPlaylistRestRepo) Count(...rest.QueryOptions) (int64, error) {
++	return 0, nil
++}
++
++func (m *mockPlaylistRestRepo) Read(id string) (any, error) {
++	return &model.Playlist{ID: id}, nil
++}
++
++func (m *mockPlaylistRestRepo) ReadAll(...rest.QueryOptions) (any, error) {
++	return nil, nil
++}
++
++func (m *mockPlaylistRestRepo) EntityName() string {
++	return "playlist"
++}
++
++func (m *mockPlaylistRestRepo) NewInstance() any {
++	return &model.Playlist{}
++}
++
++func (m *mockPlaylistRestRepo) Save(entity any) (string, error) {
++	m.saved = append(m.saved, *entity.(*model.Playlist))
++	return "new-id", nil
++}
++
++func (m *mockPlaylistRestRepo) Update(string, any, ...string) error {
++	m.updated++
++	return nil
++}
++
++func (m *mockPlaylistRestRepo) Delete(string) error {
++	return nil
++}
+diff --git a/server/subsonic/playlists.go b/server/subsonic/playlists.go
+index 7101f9f1..2323cd89 100644
+--- a/server/subsonic/playlists.go
++++ b/server/subsonic/playlists.go
+@@ -8,6 +8,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/navidrome/navidrome/conf"
++	"github.com/navidrome/navidrome/core/playlists"
+ 	"github.com/navidrome/navidrome/log"
+ 	"github.com/navidrome/navidrome/model"
+ 	"github.com/navidrome/navidrome/model/request"
+@@ -63,6 +64,9 @@ func (api *Router) CreatePlaylist(r *http.Request) (*responses.Subsonic, error)
+ 	ctx := r.Context()
+ 	p := req.Params(r)
+ 	songIds, _ := p.Strings("songId")
++	if err := checkTrackCount(songIds); err != nil {
++		return nil, err
++	}
+ 	playlistId, _ := p.String("playlistId")
+ 	name, _ := p.String("name")
+ 	if playlistId == "" && name == "" {
+@@ -100,6 +104,9 @@ func (api *Router) UpdatePlaylist(r *http.Request) (*responses.Subsonic, error)
+ 		return nil, err
+ 	}
+ 	songsToAdd, _ := p.Strings("songIdToAdd")
++	if err := checkTrackCount(songsToAdd); err != nil {
++		return nil, err
++	}
+ 	songIndexesToRemove, _ := p.Ints("songIndexToRemove")
+ 	var plsName *string
+ 	if s, err := p.String("name"); err == nil {
+@@ -126,6 +133,13 @@ func (api *Router) UpdatePlaylist(r *http.Request) (*responses.Subsonic, error)
+ 	return newResponse(), nil
+ }
+ 
++func checkTrackCount(ids []string) error {
++	if playlists.TooManyTracks(len(ids)) {
++		return newError(responses.ErrorGeneric, "too many songs in one request (limit is %d)", playlists.MaxTracksPerRequest())
++	}
++	return nil
++}
++
+ func (api *Router) buildPlaylist(ctx context.Context, p model.Playlist) responses.Playlist {
+ 	pls := responses.Playlist{}
+ 	pls.Id = p.ID
+diff --git a/server/subsonic/playlists_test.go b/server/subsonic/playlists_test.go
+index 1d5f6a70..2bd161c8 100644
+--- a/server/subsonic/playlists_test.go
++++ b/server/subsonic/playlists_test.go
+@@ -2,6 +2,8 @@ package subsonic
+ 
+ import (
+ 	"context"
++	"errors"
++	"slices"
+ 	"time"
+ 
+ 	"github.com/navidrome/navidrome/conf"
+@@ -9,6 +11,7 @@ import (
+ 	"github.com/navidrome/navidrome/model"
+ 	"github.com/navidrome/navidrome/model/criteria"
+ 	"github.com/navidrome/navidrome/model/request"
++	"github.com/navidrome/navidrome/server/subsonic/responses"
+ 	"github.com/navidrome/navidrome/tests"
+ 	. "github.com/onsi/ginkgo/v2"
+ 	. "github.com/onsi/gomega"
+@@ -305,8 +308,51 @@ var _ = Describe("UpdatePlaylist", func() {
+ 	})
+ })
+ 
++var _ = Describe("playlist track limit", func() {
++	var router *Router
++	var fp *fakePlaylists
++
++	BeforeEach(func() {
++		fp = &fakePlaylists{}
++		router = New(&tests.MockDataStore{}, nil, nil, nil, nil, nil, nil, nil, fp, nil, nil, nil, nil, nil, nil, nil)
++		conf.Server.DevMaxPlaylistTracksPerRequest = 3
++	})
++
++	songParams := func(param string, n int) []string { return slices.Repeat([]string{param + "=s1"}, n) }
++	expectGenericError := func(err error) {
++		var subErr subError
++		Expect(errors.As(err, &subErr)).To(BeTrue())
++		Expect(subErr.code).To(Equal(responses.ErrorGeneric))
++	}
++
++	DescribeTable("creates a playlist with up to DevMaxPlaylistTracksPerRequest songs",
++		func(limit, sent int) {
++			conf.Server.DevMaxPlaylistTracksPerRequest = limit
++			_, err := router.CreatePlaylist(newGetRequest(append([]string{"name=Mix"}, songParams("songId", sent)...)...))
++			Expect(err).ToNot(HaveOccurred())
++			Expect(fp.lastCreate).To(HaveLen(sent))
++		},
++		Entry("exactly the limit", 3, 3),
++		Entry("any number when the limit is 0", 0, 4),
++	)
++
++	It("rejects createPlaylist with more songs than the limit, with error code 0", func() {
++		_, err := router.CreatePlaylist(newGetRequest(append([]string{"name=Mix"}, songParams("songId", 4)...)...))
++		expectGenericError(err)
++		Expect(fp.createCalled).To(BeFalse())
++	})
++
++	It("rejects updatePlaylist adding more songs than the limit, with error code 0", func() {
++		_, err := router.UpdatePlaylist(newGetRequest(append([]string{"playlistId=123"}, songParams("songIdToAdd", 4)...)...))
++		expectGenericError(err)
++		Expect(fp.lastPlaylistID).To(BeEmpty())
++	})
++})
++
+ type fakePlaylists struct {
+ 	playlists.Playlists
++	createCalled   bool
++	lastCreate     []string
+ 	lastPlaylistID string
+ 	lastName       *string
+ 	lastComment    *string
+@@ -315,6 +361,16 @@ type fakePlaylists struct {
+ 	lastRemove     []int
+ }
+ 
++func (f *fakePlaylists) Create(_ context.Context, _ string, _ string, ids []string) (string, error) {
++	f.createCalled = true
++	f.lastCreate = ids
++	return "new-id", nil
++}
++
++func (f *fakePlaylists) GetWithTracks(_ context.Context, id string) (*model.Playlist, error) {
++	return &model.Playlist{ID: id}, nil
++}
++
+ func (f *fakePlaylists) Update(ctx context.Context, playlistID string, name *string, comment *string, public *bool, idsToAdd []string, idxToRemove []int) error {
+ 	f.lastPlaylistID = playlistID
+ 	f.lastName = name

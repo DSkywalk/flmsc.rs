@@ -115,7 +115,7 @@ fn run(commands: &Commands) -> Result<Option<std::path::PathBuf>, eframe::Error>
     let app = SharedApp::default();
     loop {
         let (shared, started) = (Rc::clone(&app), first.take());
-        let (player, commands_of_app) = (player.clone(), commands.clone());
+        let (player_of_app, commands_of_app) = (player.clone(), commands.clone());
         let downloads_of_app = downloads.clone();
         eframe::run_native(
             "fl-music",
@@ -124,10 +124,11 @@ fn run(commands: &Commands) -> Result<Option<std::path::PathBuf>, eframe::Error>
                 let ctx = &context.egui_ctx;
                 let mut earlier = 0.0;
                 if let Some((settings, changes)) = started {
-                    let window = system::media::window_handle(context);
+                    let window = system::media::window_handle();
                     let commands = commands_of_app.clone();
-                    system::media::start(player.clone(), changes, commands, window);
-                    let app = App::new(ctx, settings, player, downloads_of_app, commands_of_app);
+                    system::media::start(player_of_app.clone(), changes, commands, window);
+                    let (player, downloads) = (player_of_app, downloads_of_app);
+                    let app = App::new(ctx, settings, player, downloads, commands_of_app);
                     *shared.borrow_mut() = Some(app);
                 } else if let Some(app) = &mut *shared.borrow_mut() {
                     earlier = app.attach(ctx);
@@ -148,6 +149,8 @@ fn run(commands: &Commands) -> Result<Option<std::path::PathBuf>, eframe::Error>
             !app.stays_open() || commands.wait().contains(&Command::Quit)
         };
         if quits {
+            // The music may have gone on after the window closed.
+            player.save();
             downloads.save();
             return Ok(app.relaunch.take());
         }

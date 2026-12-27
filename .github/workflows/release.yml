@@ -1,0 +1,121 @@
+# Builds the app for Linux, Windows and macOS when a tag like v1.0.1 is pushed, and leaves a draft of
+# its Release with the files and the notes of CHANGELOG.ES.md. Nobody sees it until it's published.
+#
+# «Run workflow», in the Actions page, only builds: the files can be downloaded from that run.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The version used at home: a newer one could complain about code that is fine.
+  RUSTUP_TOOLCHAIN: 1.99.0
+
+# Containers use another shell if nothing is said.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  notes:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the version and take its notes
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME but Cargo.toml says $VERSION"
+            exit 1
+          fi
+          awk -v title="## $VERSION" '/^## /{found = ($0 == title); next} found' CHANGELOG.ES.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.ES.md has nothing under «## $VERSION»"
+            exit 1
+          fi
+          cat notes.md
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notes
+          path: notes.md
+
+  build:
+    needs: notes
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            runs-on: ubuntu-24.04
+            # The oldest system where the package works. GitHub has no machine with it any more.
+            container: ubuntu:20.04
+            packages: build-essential ca-certificates curl libasound2-dev pkg-config
+            command: package
+          - name: windows
+            runs-on: ubuntu-24.04
+            packages: gcc-mingw-w64-x86-64 nasm
+            targets: x86_64-pc-windows-gnu
+            command: windows
+          - name: macos
+            # It builds for both processors. Don't ask for a fixed version with Intel: they are
+            # retired one by one, and then the job waits for ever.
+            runs-on: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            command: macos
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runs-on }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the libraries
+        if: matrix.packages
+        run: |
+          # In the container there is no sudo, nor need of it.
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${{ matrix.packages }}
+      - name: Install Rust
+        run: |
+          if ! command -v rustup; then
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+          for target in ${{ matrix.targets }}; do rustup target add "$target"; done
+      - name: Build
+        run: ./build.sh ${{ matrix.command }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: notes
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: app-*
+          path: dist
+          merge-multiple: true
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
+            --title "FL.music ${GITHUB_REF_NAME#v}" --notes-file notes.md

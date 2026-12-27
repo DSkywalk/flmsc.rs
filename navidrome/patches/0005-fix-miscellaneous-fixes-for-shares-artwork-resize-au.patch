@@ -1,0 +1,835 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Fri, 11 Sep 2026 15:03:54 -0400
+Subject: [PATCH 05/51] fix: miscellaneous fixes for shares, artwork resize,
+ auth limits, and watcher start (#6098)
+
+* fix(artwork): cap declared image dimensions before resizing
+
+resizeStaticImage decoded the image with a raw image.Decode, so a small file declaring huge dimensions (e.g. a PNG header claiming 50k x 50k) forced a multi-gigabyte allocation on the serve-time resize path. The processor already guards its own decodes with decodeCapped; use it here too so the same 64M pixel cap applies to uploaded and sidecar images served through the cache.
+
+* fix(share): validate every resource ID and reject mixed types when saving
+
+Save only resolved the first ID in ResourceIDs to pick the resource type; the remaining IDs were never checked. A non-existent or hidden entity could ride along behind a valid first ID, and IDs of different kinds were accepted as one share. Resolve every ID as the current user and require all of them to be the same kind, returning ErrNotFound or ErrValidation otherwise.
+
+* fix(share): scope album and media file shares to the owner's libraries
+
+loadMedia already loaded artist and playlist shares as the share owner, but album and media_file shares used the repository context. Public share rendering carries no user, so the library filter was skipped and the share listed albums and tracks from libraries the owner cannot access. Streaming was already blocked, so only metadata leaked. Use ownerContext for all resource types.
+
+* fix(server): limit login payload size and surface first-admin creation errors
+
+The unauthenticated /login and /createAdmin handlers decoded the request body
+with no size limit. Add a body-limit middleware to the /auth route group that
+caps the payload at 8KiB, which is plenty for a username and password. Also
+make createAdminUser return the datastore error instead of logging it and
+returning nil, which previously let createAdmin proceed to a login attempt for
+a user that was never saved.
+
+* fix(conf): create the log file readable only by the owner
+
+The log file was created with mode 0644, so other local users could read it. Logs can contain usernames, paths and, at trace level, request details, so create it with 0600 instead. Existing files keep their current mode.
+
+* fix(lastfm): stop logging the auth token when fetching the session key fails
+
+The Last.fm callback token was written to the log as a structured field on failure. The redaction hook only matches value patterns, so it was not masked. Drop the field; the request ID is enough to correlate the failure.
+
+* fix(db): allow a music folder path containing a single quote on fresh databases
+
+The library table migration interpolated conf.Server.MusicFolder into the SQL with fmt.Sprintf, so a path such as /music/Rock 'n' Roll produced invalid SQL and the migration failed on a brand new database. Bind the path as a parameter instead.
+
+* fix(scanner): return an error when the folder watcher cannot start
+
+When notify.Watch failed, the watcher goroutine logged the error and exited, but never signalled the started channel, so Start blocked until its context was cancelled and left the watching flag set. Call notify.Watch before spawning the event loop, so Start returns the error right away, the started/failed signalling goes away, and the storage can be watched again later.
+
+* fix(jellyfin): limit the login request body size
+
+The Jellyfin AuthenticateByName endpoint decoded its JSON body with no size limit, the same gap the native /auth routes had. Export the login body-limit middleware from the server package and apply it to the Jellyfin login route, before the optional per-IP rate limiter, so both unauthenticated login surfaces share the same 8KiB cap.
+
+* fix(scanner): share one scanner instance across all injectors
+
+Each wire injector built its own scanner controller, so the Subsonic and native API routers held a different instance from the ones used by the startup scan, the periodic scan, the folder watcher and the SIGUSR1 handler. Status reads the in-progress file and folder counters from its own instance, so getScanStatus reported scanning=true with count=0 for every scan not started through the API. Verified live with a startup scan: master reports count 0 while scanning, this branch reports the real counts. Expose the controller through a singleton, as the watcher, broker and play tracker already are, and wire everything to it. New stays available for tests that need isolated controllers.
+
+* fix(share): do not panic when a media file share has no visible tracks
+
+Share.CoverArtID picked a random track for media file shares without checking that any track was loaded. The tracks are empty when the files went missing, were deleted, or the owner lost access to their library, and the public share page then panicked inside the random pick and returned a 500. Return an empty artwork ID instead, so the page renders with the placeholder cover. The old guard on the split resource IDs was dead code, since SplitN always returns at least one element.
+
+(cherry picked from commit 2dc09836291a1eadaced27cbeb938d875635d9ef)
+
+Adapted to v0.63.2: left out the single scanner instance and the Jellyfin parts. The pixel cap comes from #5847, and is also used for the covers of a playlist. Negative artwork sizes mean the original size.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ adapters/lastfm/auth_router.go                |   2 +-
+ conf/configuration.go                         |   2 +-
+ conf/configuration_test.go                    |  17 +++
+ core/artwork/artwork.go                       |   2 +
+ core/artwork/reader_playlist.go               |   6 +-
+ core/artwork/reader_resized.go                |  23 +++-
+ core/artwork/resize_test.go                   |  30 +++++
+ core/share.go                                 |  45 +++++---
+ core/share_test.go                            |  13 +++
+ core/storage/local/watcher.go                 |  23 ++--
+ core/storage/local/watcher_test.go            |  15 +++
+ .../20240511220020_add_library_table.go       |   9 +-
+ model/get_entity.go                           |  25 ++++-
+ model/share.go                                |   7 +-
+ model/share_test.go                           |  19 ++++
+ persistence/share_repository.go               |  38 ++++---
+ persistence/share_repository_test.go          | 104 ++++++++++++++++++
+ server/auth.go                                |  11 ++
+ server/auth_test.go                           |  16 +++
+ server/server.go                              |   1 +
+ 20 files changed, 346 insertions(+), 62 deletions(-)
+ create mode 100644 core/artwork/resize_test.go
+ create mode 100644 model/share_test.go
+
+diff --git a/adapters/lastfm/auth_router.go b/adapters/lastfm/auth_router.go
+index 499863e2..19fad09a 100644
+--- a/adapters/lastfm/auth_router.go
++++ b/adapters/lastfm/auth_router.go
+@@ -133,7 +133,7 @@ func (s *Router) callback(w http.ResponseWriter, r *http.Request) {
+ func (s *Router) fetchSessionKey(ctx context.Context, uid, token string) error {
+ 	sessionKey, err := s.client.getSession(ctx, token)
+ 	if err != nil {
+-		log.Error(ctx, "Could not fetch LastFM session key", "userId", uid, "token", token,
++		log.Error(ctx, "Could not fetch LastFM session key", "userId", uid,
+ 			"requestId", middleware.GetReqID(ctx), err)
+ 		return err
+ 	}
+diff --git a/conf/configuration.go b/conf/configuration.go
+index 8646bf07..6828e792 100644
+--- a/conf/configuration.go
++++ b/conf/configuration.go
+@@ -372,7 +372,7 @@ func Load(noConfigDump bool) {
+ 		if mkErr := os.MkdirAll(filepath.Dir(Server.LogFile), os.ModePerm); mkErr != nil {
+ 			logFatal(fmt.Sprintf("Error creating log file directory: %s", mkErr.Error()))
+ 		}
+-		out, err = os.OpenFile(Server.LogFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
++		out, err = os.OpenFile(Server.LogFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+ 		if err != nil {
+ 			logFatal(fmt.Sprintf("Error opening log file %s: %s", Server.LogFile, err.Error()))
+ 		}
+diff --git a/conf/configuration_test.go b/conf/configuration_test.go
+index 9c25a0d1..b9470ecf 100644
+--- a/conf/configuration_test.go
++++ b/conf/configuration_test.go
+@@ -4,9 +4,11 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"runtime"
+ 	"testing"
+ 
+ 	"github.com/navidrome/navidrome/conf"
++	"github.com/navidrome/navidrome/log"
+ 	. "github.com/onsi/ginkgo/v2"
+ 	. "github.com/onsi/gomega"
+ 	"github.com/spf13/viper"
+@@ -194,6 +196,21 @@ var _ = Describe("Configuration", func() {
+ 			}).To(PanicWith(ContainSubstring("Error creating log file directory")))
+ 		})
+ 
++		It("creates the log file readable only by the owner", func() {
++			if runtime.GOOS == "windows" {
++				Skip("file modes are not enforced on Windows")
++			}
++			logFile := filepath.Join(GinkgoT().TempDir(), "navidrome.log")
++			viper.SetDefault("datafolder", GinkgoT().TempDir())
++			viper.SetDefault("logfile", logFile)
++			DeferCleanup(log.SetOutput, os.Stderr)
++			conf.Load(true)
++
++			info, err := os.Stat(logFile)
++			Expect(err).ToNot(HaveOccurred())
++			Expect(info.Mode().Perm()).To(Equal(os.FileMode(0600)))
++		})
++
+ 		It("is called when BaseURL is invalid", func() {
+ 			viper.SetDefault("datafolder", GinkgoT().TempDir())
+ 			viper.SetDefault("baseurl", "://invalid")
+diff --git a/core/artwork/artwork.go b/core/artwork/artwork.go
+index b8c395c1..7be5827b 100644
+--- a/core/artwork/artwork.go
++++ b/core/artwork/artwork.go
+@@ -58,6 +58,8 @@ func (a *artwork) GetOrPlaceholder(ctx context.Context, id string, size int, squ
+ }
+ 
+ func (a *artwork) Get(ctx context.Context, artID model.ArtworkID, size int, square bool) (reader io.ReadCloser, lastUpdate time.Time, err error) {
++	// A negative size would reach the resizer as a negative canvas. Treat it as the original size.
++	size = max(size, 0)
+ 	artReader, err := a.getArtworkReader(ctx, artID, size, square)
+ 	if err != nil {
+ 		return nil, time.Time{}, err
+diff --git a/core/artwork/reader_playlist.go b/core/artwork/reader_playlist.go
+index 09707843..ac201a90 100644
+--- a/core/artwork/reader_playlist.go
++++ b/core/artwork/reader_playlist.go
+@@ -196,7 +196,11 @@ func (a *playlistArtworkReader) loadTiles(ctx context.Context) ([]image.Image, e
+ }
+ 
+ func (a *playlistArtworkReader) createTile(_ context.Context, r io.ReadCloser) (image.Image, error) {
+-	img, _, err := image.Decode(r)
++	data, err := io.ReadAll(r)
++	if err != nil {
++		return nil, err
++	}
++	img, _, err := decodeCapped(data)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/core/artwork/reader_resized.go b/core/artwork/reader_resized.go
+index cd16cbad..1af94c7c 100644
+--- a/core/artwork/reader_resized.go
++++ b/core/artwork/reader_resized.go
+@@ -148,8 +148,29 @@ func toFastScaleType(img image.Image) image.Image {
+ 	}
+ }
+ 
++// maxImagePixels guards against decompression bombs: a tiny file can declare a canvas that
++// image.Decode would expand into gigabytes.
++const maxImagePixels = 64 << 20
++
++// decodeCapped rejects declared dimensions over maxImagePixels before the full-decode allocation.
++func decodeCapped(data []byte) (image.Image, string, error) {
++	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
++	if err != nil {
++		return nil, "", fmt.Errorf("decode image config: %w", err)
++	}
++	// Compared by division so the cap cannot be defeated by an int64 overflow.
++	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxImagePixels/cfg.Height {
++		return nil, "", fmt.Errorf("image dimensions %dx%d exceed pixel cap %d", cfg.Width, cfg.Height, maxImagePixels)
++	}
++	img, _, err := image.Decode(bytes.NewReader(data))
++	if err != nil {
++		return nil, "", fmt.Errorf("decode image: %w", err)
++	}
++	return img, format, nil
++}
++
+ func resizeStaticImage(data []byte, size int, square bool) (io.Reader, int, error) {
+-	original, format, err := image.Decode(bytes.NewReader(data))
++	original, format, err := decodeCapped(data)
+ 	if err != nil {
+ 		return nil, 0, err
+ 	}
+diff --git a/core/artwork/resize_test.go b/core/artwork/resize_test.go
+new file mode 100644
+index 00000000..3d1344f2
+--- /dev/null
++++ b/core/artwork/resize_test.go
+@@ -0,0 +1,30 @@
++package artwork
++
++import (
++	"encoding/binary"
++	"hash/crc32"
++
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++// pngHeaderWithDims builds the start of a PNG that declares the given dimensions, without pixels.
++func pngHeaderWithDims(w, h uint32) []byte {
++	ihdr := make([]byte, 13)
++	binary.BigEndian.PutUint32(ihdr[0:], w)
++	binary.BigEndian.PutUint32(ihdr[4:], h)
++	ihdr[8] = 8 // bit depth
++	ihdr[9] = 2 // color type: truecolor
++	chunk := append([]byte("IHDR"), ihdr...)
++	out := []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
++	out = binary.BigEndian.AppendUint32(out, uint32(len(ihdr)))
++	out = append(out, chunk...)
++	return binary.BigEndian.AppendUint32(out, crc32.ChecksumIEEE(chunk))
++}
++
++var _ = Describe("resizeStaticImage", func() {
++	It("rejects images whose declared dimensions exceed the pixel cap before decoding", func() {
++		_, _, err := resizeStaticImage(pngHeaderWithDims(9000, 9000), 300, false)
++		Expect(err).To(MatchError(ContainSubstring("exceed pixel cap")))
++	})
++})
+diff --git a/core/share.go b/core/share.go
+index 5a611c7f..77a8d52c 100644
+--- a/core/share.go
++++ b/core/share.go
+@@ -2,6 +2,8 @@ package core
+ 
+ import (
+ 	"context"
++	"fmt"
++	"slices"
+ 	"strings"
+ 	"time"
+ 
+@@ -98,27 +100,19 @@ func (r *shareRepositoryWrapper) Save(entity any) (string, error) {
+ 		s.ExpiresAt = new(time.Now().Add(conf.Server.DefaultShareExpiration))
+ 	}
+ 
+-	firstId, _, _ := strings.Cut(s.ResourceIDs, ",")
+-	v, err := model.GetEntityByID(r.ctx, r.ds, firstId)
++	s.ResourceType, err = r.resourceType(s.ResourceIDs)
+ 	if err != nil {
+ 		return "", err
+ 	}
+-	switch v.(type) {
+-	case *model.Artist:
+-		s.ResourceType = "artist"
++	switch s.ResourceType {
++	case "artist":
+ 		s.Contents = r.contentsLabelFromArtist(s.ID, s.ResourceIDs)
+-	case *model.Album:
+-		s.ResourceType = "album"
++	case "album":
+ 		s.Contents = r.contentsLabelFromAlbums(s.ID, s.ResourceIDs)
+-	case *model.Playlist:
+-		s.ResourceType = "playlist"
++	case "playlist":
+ 		s.Contents = r.contentsLabelFromPlaylist(s.ID, s.ResourceIDs)
+-	case *model.MediaFile:
+-		s.ResourceType = "media_file"
++	case "media_file":
+ 		s.Contents = r.contentsLabelFromMediaFiles(s.ID, s.ResourceIDs)
+-	default:
+-		log.Error(r.ctx, "Invalid Resource ID", "id", firstId)
+-		return "", model.ErrNotFound
+ 	}
+ 
+ 	s.Contents = str.TruncateRunes(s.Contents, 30, "...")
+@@ -127,6 +121,29 @@ func (r *shareRepositoryWrapper) Save(entity any) (string, error) {
+ 	return id, err
+ }
+ 
++var shareableKinds = []model.Kind{model.KindArtistArtwork, model.KindAlbumArtwork, model.KindPlaylistArtwork, model.KindMediaFileArtwork}
++
++// resourceType resolves every ID as the current user, so an entity they cannot see cannot
++// ride along behind a valid first one, and requires all IDs to be of the same kind.
++func (r *shareRepositoryWrapper) resourceType(resourceIDs string) (string, error) {
++	resourceType := ""
++	for _, id := range strings.Split(resourceIDs, ",") {
++		kind, err := model.GetEntityKindByID(r.ctx, r.ds, id)
++		if err != nil {
++			return "", err
++		}
++		if !slices.Contains(shareableKinds, kind) {
++			log.Error(r.ctx, "Invalid Resource ID", "id", id)
++			return "", model.ErrNotFound
++		}
++		if resourceType != "" && kind.String() != resourceType {
++			return "", fmt.Errorf("%w: share mixes %s and %s resources", model.ErrValidation, resourceType, kind)
++		}
++		resourceType = kind.String()
++	}
++	return resourceType, nil
++}
++
+ func (r *shareRepositoryWrapper) Update(id string, entity any, _ ...string) error {
+ 	cols := []string{"description", "downloadable"}
+ 
+diff --git a/core/share_test.go b/core/share_test.go
+index 475d40ec..a5ee0428 100644
+--- a/core/share_test.go
++++ b/core/share_test.go
+@@ -70,6 +70,19 @@ var _ = Describe("Share", func() {
+ 				Expect(err).ToNot(HaveOccurred())
+ 				Expect(entity.Contents).To(Equal("私の中の幻想的世界観及びその顕現を想起させたある現実で..."))
+ 			})
++
++			It("fails when any of the resource IDs does not exist", func() {
++				entity := &model.Share{Description: "test", ResourceIDs: "123,missing"}
++				_, err := repo.Save(entity)
++				Expect(err).To(MatchError(model.ErrNotFound))
++			})
++
++			It("fails when the resource IDs are of mixed types", func() {
++				_ = ds.MediaFile(ctx).Put(&model.MediaFile{ID: "456", Title: "Example Media File"})
++				entity := &model.Share{Description: "test", ResourceIDs: "123,456"}
++				_, err := repo.Save(entity)
++				Expect(err).To(HaveOccurred())
++			})
+ 		})
+ 
+ 		Describe("Update", func() {
+diff --git a/core/storage/local/watcher.go b/core/storage/local/watcher.go
+index 1b8a4e0c..ef404d49 100644
+--- a/core/storage/local/watcher.go
++++ b/core/storage/local/watcher.go
+@@ -3,6 +3,7 @@ package local
+ import (
+ 	"context"
+ 	"errors"
++	"fmt"
+ 	"path/filepath"
+ 	"strings"
+ 
+@@ -18,22 +19,18 @@ func (s *localStorage) Start(ctx context.Context) (<-chan string, error) {
+ 		return nil, errors.New("watcher already started")
+ 	}
+ 	input := make(chan notify.EventInfo, 500)
+-	output := make(chan string, 500)
++	libPath := filepath.Join(s.u.Path, "...")
++	log.Debug(ctx, "Starting watcher", "lib", libPath)
++	if err := notify.Watch(libPath, input, WatchEvents); err != nil {
++		s.watching.Store(false)
++		return nil, fmt.Errorf("starting watcher on %s: %w", libPath, err)
++	}
+ 
+-	started := make(chan struct{})
++	output := make(chan string, 500)
+ 	go func() {
+ 		defer close(input)
+ 		defer close(output)
+-
+-		libPath := filepath.Join(s.u.Path, "...")
+-		log.Debug(ctx, "Starting watcher", "lib", libPath)
+-		err := notify.Watch(libPath, input, WatchEvents)
+-		if err != nil {
+-			log.Error("Error starting watcher", "lib", libPath, err)
+-			return
+-		}
+ 		defer notify.Stop(input)
+-		close(started) // signals the main goroutine we have started
+ 
+ 		for {
+ 			select {
+@@ -49,9 +46,5 @@ func (s *localStorage) Start(ctx context.Context) (<-chan string, error) {
+ 			}
+ 		}
+ 	}()
+-	select {
+-	case <-started:
+-	case <-ctx.Done():
+-	}
+ 	return output, nil
+ }
+diff --git a/core/storage/local/watcher_test.go b/core/storage/local/watcher_test.go
+index 8d2d3136..37387c76 100644
+--- a/core/storage/local/watcher_test.go
++++ b/core/storage/local/watcher_test.go
+@@ -137,3 +137,18 @@ type noopExtractor struct{}
+ 
+ func (s noopExtractor) Parse(files ...string) (map[string]metadata.Info, error) { return nil, nil }
+ func (s noopExtractor) Version() string                                         { return "0" }
++
++var _ = Describe("Watcher.Start", func() {
++	It("returns an error instead of hanging when the path cannot be watched", func() {
++		local.RegisterExtractor("noop", func(fs fs.FS, path string) local.Extractor { return noopExtractor{} })
++		conf.Server.Scanner.Extractor = "noop"
++		ls, err := storage.For(filepath.Join(GinkgoT().TempDir(), "does-not-exist"))
++		Expect(err).ToNot(HaveOccurred())
++		lsw := ls.(storage.Watcher)
++
++		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++		defer cancel()
++		_, err = lsw.Start(ctx)
++		Expect(err).To(HaveOccurred())
++	})
++})
+diff --git a/db/migrations/20240511220020_add_library_table.go b/db/migrations/20240511220020_add_library_table.go
+index 55b521ca..d7b4aa5c 100644
+--- a/db/migrations/20240511220020_add_library_table.go
++++ b/db/migrations/20240511220020_add_library_table.go
+@@ -3,7 +3,6 @@ package migrations
+ import (
+ 	"context"
+ 	"database/sql"
+-	"fmt"
+ 
+ 	"github.com/navidrome/navidrome/conf"
+ 	"github.com/pressly/goose/v3"
+@@ -28,10 +27,10 @@ func upAddLibraryTable(ctx context.Context, tx *sql.Tx) error {
+ 		return err
+ 	}
+ 
+-	_, err = tx.ExecContext(ctx, fmt.Sprintf(`
+-		insert into library(id, name, path) values(1, 'Music Library', '%s');
+-		delete from property where id like 'LastScan-%%';
+-`, conf.Server.MusicFolder))
++	_, err = tx.ExecContext(ctx, `
++		insert into library(id, name, path) values(1, 'Music Library', ?);
++		delete from property where id like 'LastScan-%';
++`, conf.Server.MusicFolder)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/model/get_entity.go b/model/get_entity.go
+index 60972b2e..41c9118a 100644
+--- a/model/get_entity.go
++++ b/model/get_entity.go
+@@ -6,25 +6,38 @@ import (
+ 
+ // TODO: Should the type be encoded in the ID?
+ func GetEntityByID(ctx context.Context, ds DataStore, id string) (any, error) {
++	entity, _, err := getEntity(ctx, ds, id)
++	return entity, err
++}
++
++// GetEntityKindByID resolves a bare entity id to its artwork Kind, searching the same tables as
++// GetEntityByID.
++func GetEntityKindByID(ctx context.Context, ds DataStore, id string) (Kind, error) {
++	_, kind, err := getEntity(ctx, ds, id)
++	return kind, err
++}
++
++// getEntity returns the entity that owns the id, and its Kind.
++func getEntity(ctx context.Context, ds DataStore, id string) (any, Kind, error) {
+ 	ar, err := ds.Artist(ctx).Get(id)
+ 	if err == nil {
+-		return ar, nil
++		return ar, KindArtistArtwork, nil
+ 	}
+ 	al, err := ds.Album(ctx).Get(id)
+ 	if err == nil {
+-		return al, nil
++		return al, KindAlbumArtwork, nil
+ 	}
+ 	pls, err := ds.Playlist(ctx).Get(id)
+ 	if err == nil {
+-		return pls, nil
++		return pls, KindPlaylistArtwork, nil
+ 	}
+ 	mf, err := ds.MediaFile(ctx).Get(id)
+ 	if err == nil {
+-		return mf, nil
++		return mf, KindMediaFileArtwork, nil
+ 	}
+ 	r, err := ds.Radio(ctx).Get(id)
+ 	if err == nil {
+-		return r, nil
++		return r, KindRadioArtwork, nil
+ 	}
+-	return nil, err
++	return nil, Kind{}, err
+ }
+diff --git a/model/share.go b/model/share.go
+index ce0846d6..cf1f4cb3 100644
+--- a/model/share.go
++++ b/model/share.go
+@@ -32,9 +32,6 @@ type Share struct {
+ 
+ func (s Share) CoverArtID() ArtworkID {
+ 	ids := strings.SplitN(s.ResourceIDs, ",", 2)
+-	if len(ids) == 0 {
+-		return ArtworkID{}
+-	}
+ 	switch s.ResourceType {
+ 	case "album":
+ 		return Album{ID: ids[0]}.CoverArtID()
+@@ -43,6 +40,10 @@ func (s Share) CoverArtID() ArtworkID {
+ 	case "artist":
+ 		return Artist{ID: ids[0]}.CoverArtID()
+ 	}
++	// Tracks can be empty when they went missing or the owner lost access to their library.
++	if len(s.Tracks) == 0 {
++		return ArtworkID{}
++	}
+ 	rnd := random.Int64N(len(s.Tracks))
+ 	return s.Tracks[rnd].CoverArtID()
+ }
+diff --git a/model/share_test.go b/model/share_test.go
+new file mode 100644
+index 00000000..b5e38af5
+--- /dev/null
++++ b/model/share_test.go
+@@ -0,0 +1,19 @@
++package model_test
++
++import (
++	"github.com/navidrome/navidrome/model"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++var _ = Describe("Share.CoverArtID", func() {
++	It("returns an empty artwork ID for a media file share with no visible tracks", func() {
++		s := model.Share{ResourceType: "media_file", ResourceIDs: "mf-1"}
++		Expect(s.CoverArtID()).To(Equal(model.ArtworkID{}))
++	})
++
++	It("picks a track's cover for a media file share", func() {
++		s := model.Share{ResourceType: "media_file", ResourceIDs: "mf-1", Tracks: model.MediaFiles{{ID: "mf-1"}}}
++		Expect(s.CoverArtID()).To(Equal(model.MediaFile{ID: "mf-1"}.CoverArtID()))
++	})
++})
+diff --git a/persistence/share_repository.go b/persistence/share_repository.go
+index 0013e782..d57d2a26 100644
+--- a/persistence/share_repository.go
++++ b/persistence/share_repository.go
+@@ -72,7 +72,6 @@ func (r *shareRepository) GetAll(options ...model.QueryOptions) (model.Shares, e
+ }
+ 
+ func (r *shareRepository) loadMedia(share *model.Share) error {
+-	var err error
+ 	ids := strings.Split(share.ResourceIDs, ",")
+ 	if len(ids) == 0 {
+ 		return nil
+@@ -80,35 +79,31 @@ func (r *shareRepository) loadMedia(share *model.Share) error {
+ 	noMissing := func(cond Sqlizer) Sqlizer {
+ 		return And{cond, Eq{"missing": false}}
+ 	}
++	// Load as the share owner so their library access is applied, whoever renders the share.
++	ctx, err := r.ownerContext(share)
++	if err != nil {
++		return err
++	}
+ 	switch share.ResourceType {
+ 	case "artist":
+-		albumRepo := NewAlbumRepository(r.ctx, r.db)
++		albumRepo := NewAlbumRepository(ctx, r.db)
+ 		share.Albums, err = albumRepo.GetAll(model.QueryOptions{Filters: noMissing(Eq{"album_artist_id": ids}), Sort: "artist"})
+ 		if err != nil {
+ 			return err
+ 		}
+-		mfRepo := NewMediaFileRepository(r.ctx, r.db)
++		mfRepo := NewMediaFileRepository(ctx, r.db)
+ 		share.Tracks, err = mfRepo.GetAll(model.QueryOptions{Filters: noMissing(Eq{"album_artist_id": ids}), Sort: "artist"})
+ 		return err
+ 	case "album":
+-		albumRepo := NewAlbumRepository(r.ctx, r.db)
++		albumRepo := NewAlbumRepository(ctx, r.db)
+ 		share.Albums, err = albumRepo.GetAll(model.QueryOptions{Filters: noMissing(Eq{"album.id": ids})})
+ 		if err != nil {
+ 			return err
+ 		}
+-		mfRepo := NewMediaFileRepository(r.ctx, r.db)
++		mfRepo := NewMediaFileRepository(ctx, r.db)
+ 		share.Tracks, err = mfRepo.GetAll(model.QueryOptions{Filters: noMissing(Eq{"album_id": ids}), Sort: "album"})
+ 		return err
+ 	case "playlist":
+-		// Load tracks as the share owner so their library access is applied.
+-		owner, err := NewUserRepository(r.ctx, r.db).Get(share.UserID)
+-		if err != nil {
+-			return fmt.Errorf("loading share owner %q: %w", share.UserID, err)
+-		}
+-		if owner == nil {
+-			return fmt.Errorf("share owner %q not found", share.UserID)
+-		}
+-		ctx := request.WithUser(r.ctx, *owner)
+ 		plsRepo := NewPlaylistRepository(ctx, r.db)
+ 		// Tracks returns nil when the playlist is no longer visible to the owner
+ 		// (e.g. it was made private after the share was created); leave the share
+@@ -124,7 +119,7 @@ func (r *shareRepository) loadMedia(share *model.Share) error {
+ 		share.Tracks = tracks.MediaFiles()
+ 		return nil
+ 	case "media_file":
+-		mfRepo := NewMediaFileRepository(r.ctx, r.db)
++		mfRepo := NewMediaFileRepository(ctx, r.db)
+ 		tracks, err := mfRepo.GetAll(model.QueryOptions{Filters: noMissing(Eq{"media_file.id": ids})})
+ 		share.Tracks = sortByIdPosition(tracks, ids)
+ 		return err
+@@ -133,6 +128,19 @@ func (r *shareRepository) loadMedia(share *model.Share) error {
+ 	return nil
+ }
+ 
++// ownerContext returns a context scoped to the share owner, so repository
++// queries apply the owner's library access when a public share is rendered.
++func (r *shareRepository) ownerContext(share *model.Share) (context.Context, error) {
++	owner, err := NewUserRepository(r.ctx, r.db).Get(share.UserID)
++	if err != nil {
++		return nil, fmt.Errorf("loading share owner %q: %w", share.UserID, err)
++	}
++	if owner == nil {
++		return nil, fmt.Errorf("share owner %q not found", share.UserID)
++	}
++	return request.WithUser(r.ctx, *owner), nil
++}
++
+ func sortByIdPosition(mfs model.MediaFiles, ids []string) model.MediaFiles {
+ 	m := map[string]int{}
+ 	for i, mf := range mfs {
+diff --git a/persistence/share_repository_test.go b/persistence/share_repository_test.go
+index 3ae45603..386d883d 100644
+--- a/persistence/share_repository_test.go
++++ b/persistence/share_repository_test.go
+@@ -228,6 +228,110 @@ var _ = Describe("ShareRepository", func() {
+ 		})
+ 	})
+ 
++	Describe("Artist, album and media file share library scoping", func() {
++		var otherLib model.Library
++		var owner model.User
++		const primaryID = "share-aa-primary"
++		const secondaryID = "share-aa-secondary"
++
++		BeforeEach(func() {
++			adminCtx := request.WithUser(log.NewContext(GinkgoT().Context()), adminUser)
++			b := GetDBXBuilder()
++
++			// A second library the owner has no access to
++			lr := NewLibraryRepository(adminCtx, b)
++			otherLib = model.Library{ID: 0, Name: "Artist Share Other Library", Path: "/share/artist/other"}
++			Expect(lr.Put(&otherLib)).To(Succeed())
++
++			ar := NewArtistRepository(adminCtx, b)
++			Expect(createArtistWithLibrary(ar, &model.Artist{ID: primaryID, Name: "AA Primary", OrderArtistName: "aa primary"}, 1)).To(Succeed())
++			Expect(createArtistWithLibrary(ar, &model.Artist{ID: secondaryID, Name: "AA Secondary", OrderArtistName: "aa secondary"}, 1)).To(Succeed())
++
++			aaParticipants := model.Participants{model.RoleAlbumArtist: {
++				{Artist: model.Artist{ID: primaryID, Name: "AA Primary"}},
++				{Artist: model.Artist{ID: secondaryID, Name: "AA Secondary"}},
++			}}
++			alr := NewAlbumRepository(adminCtx, b)
++			Expect(alr.Put(&model.Album{ID: "art-album-ok", LibraryID: 1, Name: "Art Album OK", AlbumArtistID: primaryID, AlbumArtist: "AA Primary", Participants: aaParticipants})).To(Succeed())
++			Expect(alr.Put(&model.Album{ID: "art-album-other", LibraryID: otherLib.ID, Name: "Art Album Other", AlbumArtistID: primaryID, AlbumArtist: "AA Primary", Participants: aaParticipants})).To(Succeed())
++
++			mr := NewMediaFileRepository(adminCtx, b)
++			Expect(mr.Put(&model.MediaFile{ID: "art-ok", LibraryID: 1, AlbumID: "art-album-ok", Path: "a/ok.mp3", Title: "ArtOK", AlbumArtistID: primaryID, Participants: aaParticipants})).To(Succeed())
++			Expect(mr.Put(&model.MediaFile{ID: "art-other", LibraryID: otherLib.ID, AlbumID: "art-album-other", Path: "a/other.mp3", Title: "ArtOther", AlbumArtistID: primaryID, Participants: aaParticipants})).To(Succeed())
++
++			// Non-admin owner with access to library 1 only
++			owner = createUserWithLibraries("artist-share-owner", []int{1})
++			ur := NewUserRepository(adminCtx, b)
++			Expect(ur.Put(&owner)).To(Succeed())
++			Expect(ur.SetUserLibraries(owner.ID, []int{1})).To(Succeed())
++
++			for _, s := range []struct{ id, typ, ids string }{
++				{"art-share", "artist", primaryID},
++				{"art-album-share", "album", "art-album-ok,art-album-other"},
++				{"art-mf-share", "media_file", "art-ok,art-other"},
++			} {
++				_, err := b.NewQuery(`
++					INSERT INTO share (id, user_id, description, resource_type, resource_ids, created_at, updated_at)
++					VALUES ({:id}, {:user}, {:desc}, {:type}, {:ids}, {:created}, {:updated})
++				`).Bind(map[string]any{
++					"id": s.id, "user": owner.ID, "desc": "Scope share",
++					"type": s.typ, "ids": s.ids, "created": time.Now(), "updated": time.Now(),
++				}).Execute()
++				Expect(err).ToNot(HaveOccurred())
++			}
++		})
++
++		AfterEach(func() {
++			adminCtx := request.WithUser(log.NewContext(GinkgoT().Context()), adminUser)
++			b := GetDBXBuilder()
++			_, _ = b.NewQuery(`DELETE FROM share WHERE id IN ('art-share', 'art-album-share', 'art-mf-share')`).Execute()
++			mr := NewMediaFileRepository(adminCtx, b).(*mediaFileRepository)
++			_, _ = mr.executeSQL(squirrel.Delete("media_file").Where(squirrel.Eq{"id": []string{"art-ok", "art-other"}}))
++			alr := NewAlbumRepository(adminCtx, b).(*albumRepository)
++			_, _ = alr.executeSQL(squirrel.Delete("album").Where(squirrel.Eq{"id": []string{"art-album-ok", "art-album-other"}}))
++			ar := NewArtistRepository(adminCtx, b).(*artistRepository)
++			_, _ = ar.executeSQL(squirrel.Delete("artist").Where(squirrel.Eq{"id": []string{primaryID, secondaryID}}))
++			lr := NewLibraryRepository(adminCtx, b).(*libraryRepository)
++			_ = lr.delete(squirrel.Eq{"id": otherLib.ID})
++			_ = NewUserRepository(adminCtx, b).Delete(owner.ID)
++		})
++
++		It("includes the tracks the owner can access and excludes those they cannot", func() {
++			// Read as admin (mimics the public-share render path); loadMedia must still
++			// scope to the owner's libraries.
++			adminRepo := NewShareRepository(request.WithUser(log.NewContext(GinkgoT().Context()), adminUser), GetDBXBuilder())
++			share, err := adminRepo.Get("art-share")
++			Expect(err).ToNot(HaveOccurred())
++
++			Expect(share.Tracks).To(ContainElement(HaveField("ID", "art-ok")),
++				"a track of the artist must be included")
++			Expect(share.Tracks).ToNot(ContainElement(HaveField("ID", "art-other")),
++				"a track outside the owner's libraries must not appear in the share")
++
++			Expect(share.Albums).To(ContainElement(HaveField("ID", "art-album-ok")),
++				"an album of the artist must be included")
++			Expect(share.Albums).ToNot(ContainElement(HaveField("ID", "art-album-other")),
++				"an album outside the owner's libraries must not appear in the share")
++		})
++
++		It("excludes albums and their tracks outside the owner's libraries from an album share", func() {
++			// Public share rendering has no user in the context.
++			share, err := NewShareRepository(log.NewContext(GinkgoT().Context()), GetDBXBuilder()).Get("art-album-share")
++			Expect(err).ToNot(HaveOccurred())
++			Expect(share.Albums).To(ContainElement(HaveField("ID", "art-album-ok")))
++			Expect(share.Albums).ToNot(ContainElement(HaveField("ID", "art-album-other")))
++			Expect(share.Tracks).To(ContainElement(HaveField("ID", "art-ok")))
++			Expect(share.Tracks).ToNot(ContainElement(HaveField("ID", "art-other")))
++		})
++
++		It("excludes tracks outside the owner's libraries from a media file share", func() {
++			share, err := NewShareRepository(log.NewContext(GinkgoT().Context()), GetDBXBuilder()).Get("art-mf-share")
++			Expect(err).ToNot(HaveOccurred())
++			Expect(share.Tracks).To(ContainElement(HaveField("ID", "art-ok")))
++			Expect(share.Tracks).ToNot(ContainElement(HaveField("ID", "art-other")))
++		})
++	})
++
+ 	Describe("Ownership Checks", func() {
+ 		var ownerUser = model.User{ID: "2222", UserName: "regular-user"}
+ 		var otherUser = model.User{ID: "3333", UserName: "third-user"}
+diff --git a/server/auth.go b/server/auth.go
+index 6a25f140..fc6690d2 100644
+--- a/server/auth.go
++++ b/server/auth.go
+@@ -94,6 +94,16 @@ func buildAuthPayload(user *model.User) map[string]any {
+ 	return payload
+ }
+ 
++// MaxLoginBodySize bounds the payload of unauthenticated login routes across all APIs.
++const MaxLoginBodySize = 8 << 10
++
++func LimitLoginBody(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		r.Body = http.MaxBytesReader(w, r.Body, MaxLoginBodySize)
++		next.ServeHTTP(w, r)
++	})
++}
++
+ func getCredentialsFromBody(r *http.Request) (username string, password string, err error) {
+ 	data := make(map[string]string)
+ 	decoder := json.NewDecoder(r.Body)
+@@ -148,6 +158,7 @@ func createAdminUser(ctx context.Context, ds model.DataStore, username, password
+ 	err := ds.User(ctx).Put(&initialUser)
+ 	if err != nil {
+ 		log.Error(ctx, "Could not create initial user", "user", initialUser, err)
++		return fmt.Errorf("creating initial user: %w", err)
+ 	}
+ 	return nil
+ }
+diff --git a/server/auth_test.go b/server/auth_test.go
+index f6af6f0d..69c2540d 100644
+--- a/server/auth_test.go
++++ b/server/auth_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"crypto/md5"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"net/http"
+ 	"net/http/httptest"
+@@ -63,6 +64,14 @@ var _ = Describe("Auth", func() {
+ 			})
+ 		})
+ 
++		Describe("createAdminUser", func() {
++			It("returns the error when the user cannot be saved", func() {
++				ds = &tests.MockDataStore{MockedUser: &tests.MockedUserRepo{Error: errors.New("db is down")}}
++				err := createAdminUser(context.Background(), ds, "johndoe", "secret")
++				Expect(err).To(MatchError(ContainSubstring("db is down")))
++			})
++		})
++
+ 		Describe("Login from HTTP headers", func() {
+ 			const (
+ 				trustedIpv4   = "192.168.0.42"
+@@ -199,6 +208,13 @@ var _ = Describe("Auth", func() {
+ 				Expect(resp.Code).To(Equal(http.StatusUnauthorized))
+ 			})
+ 
++			It("rejects a request body larger than the limit", func() {
++				body := `{"username":"janedoe", "password":"abc123", "padding":"` + strings.Repeat("x", MaxLoginBodySize) + `"}`
++				req = httptest.NewRequest("POST", "/login", strings.NewReader(body))
++				LimitLoginBody(http.HandlerFunc(login(ds))).ServeHTTP(resp, req)
++				Expect(resp.Code).To(Equal(http.StatusUnprocessableEntity))
++			})
++
+ 			It("logs in successfully if user exists", func() {
+ 				usr := ds.User(context.Background())
+ 				_ = usr.Put(&model.User{ID: "111", UserName: "janedoe", NewPassword: "abc123", Name: "Jane", IsAdmin: false})
+diff --git a/server/server.go b/server/server.go
+index b05c20cc..bf5a1d56 100644
+--- a/server/server.go
++++ b/server/server.go
+@@ -205,6 +205,7 @@ func (s *Server) initRoutes() {
+ func (s *Server) mountAuthenticationRoutes() chi.Router {
+ 	r := s.router
+ 	return r.Route(path.Join(conf.Server.BasePath, "/auth"), func(r chi.Router) {
++		r.Use(LimitLoginBody)
+ 		if conf.Server.AuthRequestLimit > 0 {
+ 			log.Info("Login rate limit set", "requestLimit", conf.Server.AuthRequestLimit,
+ 				"windowLength", conf.Server.AuthWindowLength)

@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Sun, 20 Sep 2026 21:10:41 -0400
+Subject: [PATCH 13/51] fix(server): enforce player ownership on create and
+ registration (#6184)
+
+POST /api/player passed the ownership check using the userId from the request body, then
+saved with the body id. When that id belonged to another user's player, the save became an
+update with no owner restriction, overwriting the row and moving it to the caller. Save now
+always creates a new player and ignores any id in the body; edits keep going through the
+owner-scoped Update.
+
+Player registration also reused a player by the id sent in the Subsonic player cookie or the
+Jellyfin DeviceId without checking its owner, letting a user attach to another user's player
+and overwrite its name, user agent and IP. Register now only reuses a player owned by the
+requesting user, falling back to the user's own players otherwise.
+
+(cherry picked from commit 9e8811e4c5cfb22a73acdca840256836794d0f13)
+
+Adapted to v0.63.2: conflict in the surrounding code only.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/players.go                       |  2 +-
+ core/players_test.go                  | 15 +++++++++++++--
+ persistence/player_repository.go      |  7 +------
+ persistence/player_repository_test.go | 21 +++++++++++++++++++++
+ 4 files changed, 36 insertions(+), 9 deletions(-)
+
+diff --git a/core/players.go b/core/players.go
+index 96391451..b757f846 100644
+--- a/core/players.go
++++ b/core/players.go
+@@ -38,7 +38,7 @@ func (p *players) Register(ctx context.Context, playerID, client, userAgent, ip
+ 	user, _ := request.UserFrom(ctx)
+ 	if playerID != "" {
+ 		plr, err = p.ds.Player(ctx).Get(playerID)
+-		if err == nil && plr.Client != client {
++		if err == nil && (plr.Client != client || plr.UserId != user.ID) {
+ 			playerID = ""
+ 		}
+ 	}
+diff --git a/core/players_test.go b/core/players_test.go
+index 90c265fc..55ec1683 100644
+--- a/core/players_test.go
++++ b/core/players_test.go
+@@ -61,8 +61,19 @@ var _ = Describe("Players", func() {
+ 			Expect(trc).To(BeNil())
+ 		})
+ 
++		It("does not reuse another user's player by ID", func() {
++			plr := &model.Player{ID: "123", Name: "A Player", Client: "client", UserId: "otheruser", UserAgent: "Pixel", TranscodingId: "1"}
++			repo.add(plr)
++			p, trc, err := players.Register(ctx, "123", "client", "chrome", "1.2.3.4")
++			Expect(err).ToNot(HaveOccurred())
++			Expect(p.ID).ToNot(Equal("123"))
++			Expect(p.UserId).To(Equal("userid"))
++			Expect(repo.lastSaved).To(Equal(p))
++			Expect(trc).To(BeNil())
++		})
++
+ 		It("finds players by ID", func() {
+-			plr := &model.Player{ID: "123", Name: "A Player", Client: "client", LastSeen: time.Time{}}
++			plr := &model.Player{ID: "123", Name: "A Player", Client: "client", UserId: "userid", LastSeen: time.Time{}}
+ 			repo.add(plr)
+ 			p, trc, err := players.Register(ctx, "123", "client", "chrome", "1.2.3.4")
+ 			Expect(err).ToNot(HaveOccurred())
+@@ -93,7 +104,7 @@ var _ = Describe("Players", func() {
+ 		})
+ 
+ 		It("finds player by ID and return its transcoding", func() {
+-			plr := &model.Player{ID: "123", Name: "A Player", Client: "client", LastSeen: time.Time{}, TranscodingId: "1"}
++			plr := &model.Player{ID: "123", Name: "A Player", Client: "client", UserId: "userid", LastSeen: time.Time{}, TranscodingId: "1"}
+ 			repo.add(plr)
+ 			p, trc, err := players.Register(ctx, "123", "client", "chrome", "1.2.3.4")
+ 			Expect(err).ToNot(HaveOccurred())
+diff --git a/persistence/player_repository.go b/persistence/player_repository.go
+index 353b0444..a2114b06 100644
+--- a/persistence/player_repository.go
++++ b/persistence/player_repository.go
+@@ -2,7 +2,6 @@ package persistence
+ 
+ import (
+ 	"context"
+-	"errors"
+ 
+ 	. "github.com/Masterminds/squirrel"
+ 	"github.com/deluan/rest"
+@@ -127,11 +126,7 @@ func (r *playerRepository) Save(entity any) (string, error) {
+ 	if !r.isPermitted(t) {
+ 		return "", rest.ErrPermissionDenied
+ 	}
+-	id, err := r.put(t.ID, t)
+-	if errors.Is(err, model.ErrNotFound) {
+-		return "", rest.ErrNotFound
+-	}
+-	return id, err
++	return r.put("", t) // Save only creates; edits go through the owner-scoped Update
+ }
+ 
+ func (r *playerRepository) Update(id string, entity any, cols ...string) error {
+diff --git a/persistence/player_repository_test.go b/persistence/player_repository_test.go
+index b7085a1f..4a7701ac 100644
+--- a/persistence/player_repository_test.go
++++ b/persistence/player_repository_test.go
+@@ -288,6 +288,27 @@ var _ = Describe("PlayerRepository", func() {
+ 			Expect(*stored).To(Equal(adminPlayer1))
+ 		})
+ 
++		It("does not let a regular user overwrite another user's player via Save with a spoofed id", func() {
++			spoofed := model.Player{
++				ID:             adminPlayer1.ID,
++				Name:           "HIJACKED",
++				UserId:         regularUser.ID,
++				ReportRealPath: true,
++			}
++
++			id, err := regularRepo.Save(&spoofed)
++			Expect(err).To(BeNil())
++			Expect(id).ToNot(Equal(adminPlayer1.ID))
++
++			stored, err := adminRepo.Get(adminPlayer1.ID)
++			Expect(err).To(BeNil())
++			Expect(*stored).To(Equal(adminPlayer1))
++
++			created, err := adminRepo.Get(id)
++			Expect(err).To(BeNil())
++			Expect(created.UserId).To(Equal(regularUser.ID))
++		})
++
+ 		It("does not let a regular user reassign their own player to another user", func() {
+ 			// Owner updates their own player but tries to give it away to the admin. The update
+ 			// succeeds for the other fields, but user_id is never written, so ownership stays put.

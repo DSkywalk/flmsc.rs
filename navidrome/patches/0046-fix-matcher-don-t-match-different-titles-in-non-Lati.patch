@@ -1,0 +1,303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Sun, 20 Dec 2026 14:06:55 -0500
+Subject: [PATCH 46/51] fix(matcher): don't match different titles in non-Latin
+ scripts (#6786)
+
+(cherry picked from commit cfacf3b08b6ef985e2cc847f3fcd3380861af1fb)
+
+Adapted to v0.63.2: this version scores the candidates in findBestMatch.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/matcher/matcher.go               | 18 ++-----
+ core/matcher/matcher_internal_test.go | 47 -----------------
+ core/matcher/matcher_test.go          | 12 +++++
+ go.mod                                |  1 -
+ go.sum                                |  2 -
+ utils/str/similarity.go               | 75 +++++++++++++++++++++++++++
+ utils/str/similarity_test.go          | 35 +++++++++++++
+ 7 files changed, 125 insertions(+), 65 deletions(-)
+ create mode 100644 utils/str/similarity.go
+ create mode 100644 utils/str/similarity_test.go
+
+diff --git a/core/matcher/matcher.go b/core/matcher/matcher.go
+index 25b8fda5..6195181f 100644
+--- a/core/matcher/matcher.go
++++ b/core/matcher/matcher.go
+@@ -14,7 +14,6 @@ import (
+ 	"github.com/navidrome/navidrome/model"
+ 	"github.com/navidrome/navidrome/utils/slice"
+ 	"github.com/navidrome/navidrome/utils/str"
+-	"github.com/xrash/smetrics"
+ )
+ 
+ // Matcher matches agent song results to local library tracks.
+@@ -289,7 +288,7 @@ func newSanitizedTrack(mf *model.MediaFile, artistIDs, artistMBIDs map[string]st
+ // to a different artist by the same name).
+ func computeSpecificityLevel(q songQuery, t sanitizedTrack, albumThreshold float64) int {
+ 	best := 0
+-	albumOK := q.album != "" && similarityRatio(t.album, q.album) >= albumThreshold
++	albumOK := q.album != "" && str.Similarity(t.album, q.album) >= albumThreshold
+ 	for _, a := range q.artists {
+ 		_, idMember := t.artistIDs[a.id]
+ 		_, mbidMember := t.artistMBIDs[a.mbid]
+@@ -573,13 +572,13 @@ func (m *Matcher) findBestMatch(q songQuery, candidates []scoredTrack, threshold
+ 
+ 	preferStarred := conf.Server.Matcher.PreferStarred
+ 	for _, c := range candidates {
+-		titleSim := similarityRatio(q.title, c.title)
++		titleSim := str.Similarity(q.title, c.title)
+ 		if titleSim < threshold {
+ 			continue
+ 		}
+ 		var albumSim float64
+ 		if q.album != "" {
+-			albumSim = similarityRatio(q.album, c.album)
++			albumSim = str.Similarity(q.album, c.album)
+ 		}
+ 		score := matchScore{
+ 			titleSimilarity:   titleSim,
+@@ -629,14 +628,3 @@ func orderAndDedup(songs []agents.Song, matches map[int]model.MediaFile, count i
+ 	}
+ 	return mfs
+ }
+-
+-// similarityRatio calculates the similarity between two strings using Jaro-Winkler algorithm.
+-func similarityRatio(a, b string) float64 {
+-	if a == b {
+-		return 1.0
+-	}
+-	if len(a) == 0 || len(b) == 0 {
+-		return 0.0
+-	}
+-	return smetrics.JaroWinkler(a, b, 0.7, 4)
+-}
+diff --git a/core/matcher/matcher_internal_test.go b/core/matcher/matcher_internal_test.go
+index 5b987d93..858cee92 100644
+--- a/core/matcher/matcher_internal_test.go
++++ b/core/matcher/matcher_internal_test.go
+@@ -8,53 +8,6 @@ import (
+ 	. "github.com/onsi/gomega"
+ )
+ 
+-var _ = Describe("similarityRatio", func() {
+-	It("returns 1.0 for identical strings", func() {
+-		Expect(similarityRatio("hello", "hello")).To(BeNumerically("==", 1.0))
+-	})
+-
+-	It("returns 0.0 for empty strings", func() {
+-		Expect(similarityRatio("", "test")).To(BeNumerically("==", 0.0))
+-		Expect(similarityRatio("test", "")).To(BeNumerically("==", 0.0))
+-	})
+-
+-	It("returns high similarity for remastered suffix", func() {
+-		ratio := similarityRatio("paranoid android", "paranoid android remastered")
+-		Expect(ratio).To(BeNumerically(">=", 0.85))
+-	})
+-
+-	It("returns high similarity for suffix additions like (Live)", func() {
+-		ratio := similarityRatio("bohemian rhapsody", "bohemian rhapsody live")
+-		Expect(ratio).To(BeNumerically(">=", 0.90))
+-	})
+-
+-	It("returns high similarity for 'yesterday' variants (common prefix)", func() {
+-		ratio := similarityRatio("yesterday", "yesterday once more")
+-		Expect(ratio).To(BeNumerically(">=", 0.85))
+-	})
+-
+-	It("returns low similarity for same suffix", func() {
+-		ratio := similarityRatio("postman (live)", "taxman (live)")
+-		Expect(ratio).To(BeNumerically("<", 0.85))
+-	})
+-
+-	It("handles unicode characters", func() {
+-		ratio := similarityRatio("dont stop believin", "don't stop believin'")
+-		Expect(ratio).To(BeNumerically(">=", 0.85))
+-	})
+-
+-	It("returns low similarity for completely different strings", func() {
+-		ratio := similarityRatio("abc", "xyz")
+-		Expect(ratio).To(BeNumerically("<", 0.5))
+-	})
+-
+-	It("is symmetric", func() {
+-		ratio1 := similarityRatio("hello world", "hello")
+-		ratio2 := similarityRatio("hello", "hello world")
+-		Expect(ratio1).To(Equal(ratio2))
+-	})
+-})
+-
+ var _ = Describe("matcher internals", func() {
+ 	It("computeSpecificityLevel uses sanitizedTrack.artistMBIDs for artist-MBID levels", func() {
+ 		q := songQuery{
+diff --git a/core/matcher/matcher_test.go b/core/matcher/matcher_test.go
+index a46db8a0..79de3831 100644
+--- a/core/matcher/matcher_test.go
++++ b/core/matcher/matcher_test.go
+@@ -192,6 +192,18 @@ var _ = Describe("Matcher", func() {
+ 				Expect(result[0].ID).To(Equal("track-fuzzy"))
+ 			})
+ 
++			It("does not match a different title whose letters only share bytes", func() {
++				conf.Server.Matcher.FuzzyThreshold = 85
++				songs := []agents.Song{
++					{Name: "ひかり", Artists: []agents.Artist{{Name: "Queen"}}},
++				}
++				queen := artistParticipants(model.Artist{ID: "queen", Name: "Queen", OrderArtistName: "queen"})
++				allowTitlePhase(model.MediaFiles{{ID: "other", Title: "ひまわり", Artist: "Queen", Participants: queen}})
++				result, err := m.MatchSongs(ctx, songs, 5)
++				Expect(err).ToNot(HaveOccurred())
++				Expect(result).To(BeEmpty())
++			})
++
+ 			It("does not match completely different titles", func() {
+ 				conf.Server.Matcher.FuzzyThreshold = 85
+ 				songs := []agents.Song{
+diff --git a/go.mod b/go.mod
+index 3935c815..acc38261 100644
+--- a/go.mod
++++ b/go.mod
+@@ -59,7 +59,6 @@ require (
+ 	github.com/stretchr/testify v1.11.1
+ 	github.com/tetratelabs/wazero v1.12.0
+ 	github.com/unrolled/secure v1.17.0
+-	github.com/xrash/smetrics v0.0.0-20250705151800-55b8f293f342
+ 	go.senan.xyz/taglib v0.11.1
+ 	go.uber.org/goleak v1.3.0
+ 	golang.org/x/image v0.43.0
+diff --git a/go.sum b/go.sum
+index 3bd042f4..792a0711 100644
+--- a/go.sum
++++ b/go.sum
+@@ -292,8 +292,6 @@ github.com/unrolled/secure v1.17.0 h1:Io7ifFgo99Bnh0J7+Q+qcMzWM6kaDPCA5FroFZEdbW
+ github.com/unrolled/secure v1.17.0/go.mod h1:BmF5hyM6tXczk3MpQkFf1hpKSRqCyhqcbiQtiAF7+40=
+ github.com/valyala/fastjson v1.6.10 h1:/yjJg8jaVQdYR3arGxPE2X5z89xrlhS0eGXdv+ADTh4=
+ github.com/valyala/fastjson v1.6.10/go.mod h1:e6FubmQouUNP73jtMLmcbxS6ydWIpOfhz34TSfO3JaE=
+-github.com/xrash/smetrics v0.0.0-20250705151800-55b8f293f342 h1:FnBeRrxr7OU4VvAzt5X7s6266i6cSVkkFPS0TuXWbIg=
+-github.com/xrash/smetrics v0.0.0-20250705151800-55b8f293f342/go.mod h1:Ohn+xnUBiLI6FVj/9LpzZWtj1/D6lUovWYBkxHVV3aM=
+ github.com/zeebo/assert v1.3.0 h1:g7C04CbJuIDKNPFHmsk4hwZDO5O+kntRxzaUoNXj+IQ=
+ github.com/zeebo/assert v1.3.0/go.mod h1:Pq9JiuJQpG8JLJdtkwrJESF0Foym2/D9XMU5ciN/wJ0=
+ github.com/zeebo/xxh3 v1.1.0 h1:s7DLGDK45Dyfg7++yxI0khrfwq9661w9EN78eP/UZVs=
+diff --git a/utils/str/similarity.go b/utils/str/similarity.go
+new file mode 100644
+index 00000000..806dbba0
+--- /dev/null
++++ b/utils/str/similarity.go
+@@ -0,0 +1,75 @@
++package str
++
++import "unicode/utf8"
++
++// Similarity returns the Jaro-Winkler similarity of two strings, from 0.0 to 1.0.
++// Each rune weighs its UTF-8 length, so a short CJK title still matches itself with a Latin suffix: "夜曲 (live)".
++func Similarity(a, b string) float64 {
++	if a == b {
++		return 1.0
++	}
++	if len(a) == 0 || len(b) == 0 {
++		return 0.0
++	}
++	return jaroWinkler([]rune(a), []rune(b))
++}
++
++// jaroWinkler raises the Jaro similarity of strings that start with the same letters.
++func jaroWinkler(a, b []rune) float64 {
++	const (
++		boostThreshold = 0.7
++		boostFactor    = 0.1
++		maxPrefixBytes = 4
++	)
++	score := jaro(a, b)
++	if score <= boostThreshold {
++		return score
++	}
++	common := 0
++	for common < min(len(a), len(b), maxPrefixBytes) && a[common] == b[common] {
++		common++
++	}
++	prefix := min(maxPrefixBytes, utf8Len(a[:common]))
++	return score + boostFactor*float64(prefix)*(1-score)
++}
++
++// jaro returns the Jaro similarity of two non-empty strings.
++func jaro(a, b []rune) float64 {
++	window := max(0, max(len(a), len(b))/2-1)
++	matchedB := make([]bool, len(b))
++	matchesA := make([]rune, 0, len(a))
++	for i, r := range a {
++		for j := max(0, i-window); j < min(len(b), i+window+1); j++ {
++			if !matchedB[j] && b[j] == r {
++				matchedB[j] = true
++				matchesA = append(matchesA, r)
++				break
++			}
++		}
++	}
++	if len(matchesA) == 0 {
++		return 0
++	}
++
++	outOfOrder, k := 0, 0
++	for j, r := range b {
++		if !matchedB[j] {
++			continue
++		}
++		if matchesA[k] != r {
++			outOfOrder += utf8.RuneLen(r)
++		}
++		k++
++	}
++	// Two matched letters in a different order in b make one transposition.
++	matches, transpositions := float64(utf8Len(matchesA)), float64(outOfOrder/2)
++	return (matches/float64(utf8Len(a)) + matches/float64(utf8Len(b)) + (matches-transpositions)/matches) / 3
++}
++
++func utf8Len(runes []rune) int {
++	n := 0
++	for _, r := range runes {
++		n += utf8.RuneLen(r)
++	}
++	return n
++}
+diff --git a/utils/str/similarity_test.go b/utils/str/similarity_test.go
+new file mode 100644
+index 00000000..357448f7
+--- /dev/null
++++ b/utils/str/similarity_test.go
+@@ -0,0 +1,35 @@
++package str_test
++
++import (
++	"github.com/navidrome/navidrome/utils/str"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++var _ = Describe("Similarity", func() {
++	DescribeTable("scores string similarity",
++		func(a, b string, matcher OmegaMatcher) {
++			Expect(str.Similarity(a, b)).To(matcher)
++		},
++		Entry("identical strings", "hello", "hello", BeNumerically("==", 1.0)),
++		Entry("empty first string", "", "test", BeNumerically("==", 0.0)),
++		Entry("empty second string", "test", "", BeNumerically("==", 0.0)),
++		Entry("remastered suffix", "paranoid android", "paranoid android remastered", BeNumerically(">=", 0.85)),
++		Entry("(Live) suffix", "bohemian rhapsody", "bohemian rhapsody live", BeNumerically(">=", 0.90)),
++		Entry("common prefix", "yesterday", "yesterday once more", BeNumerically(">=", 0.85)),
++		Entry("same suffix, different title", "postman (live)", "taxman (live)", BeNumerically("<", 0.85)),
++		Entry("punctuation differences", "dont stop believin", "don't stop believin'", BeNumerically(">=", 0.85)),
++		Entry("completely different strings", "abc", "xyz", BeNumerically("<", 0.5)),
++		Entry("transposed letters", "martha", "marhta", BeNumerically("~", 0.961, 0.001)),
++		Entry("extra letters", "dixon", "dicksonx", BeNumerically("~", 0.813, 0.001)),
++		Entry("dropped letters", "dwayne", "duane", BeNumerically("~", 0.840, 0.001)),
++		Entry("(Live) suffix on a short multi-byte title", "夜曲", "夜曲 (live)", BeNumerically(">=", 0.85)),
++		Entry("different hiragana titles", "ひかり", "ひまわり", BeNumerically("<", 0.85)),
++		Entry("different Cyrillic titles", "мама", "зима", BeNumerically("<", 0.85)),
++		Entry("multi-byte titles with no letter in common", "さくら", "ひかり", BeNumerically("==", 0.0)),
++	)
++
++	It("is symmetric", func() {
++		Expect(str.Similarity("hello world", "hello")).To(Equal(str.Similarity("hello", "hello world")))
++	})
++})

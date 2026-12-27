@@ -106,7 +106,8 @@ mod platform {
     use super::*;
     use crate::ui::images::{LOGO, render_svg};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use std::sync::Arc;
+    use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
     /// The icon; it goes away when this is dropped.
     pub struct Tray {
@@ -123,11 +124,15 @@ mod platform {
             menu.append(&PredefinedMenuItem::separator()).ok()?;
             menu.append(&MenuItem::with_id(QUIT, QUIT, true, None)).ok()?;
             let raise = commands.clone();
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
                 attend(&event.id.0, &player, &commands);
-            }));
+            })));
             TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-                if let TrayIconEvent::DoubleClick { .. } = event {
+                let (button, state) = match event {
+                    TrayIconEvent::Click { button, button_state, .. } => (button, button_state),
+                    _ => return,
+                };
+                if button == MouseButton::Left && state == MouseButtonState::Up {
                     raise.send(Command::Raise);
                 }
             }));
@@ -135,7 +140,7 @@ mod platform {
             let rgba = image.pixels().iter().flat_map(|pixel| pixel.to_srgba_unmultiplied());
             let icon = tray_icon::Icon::from_rgba(rgba.collect(), 32, 32).ok()?;
             let builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_icon(icon);
-            let icon = builder.with_tooltip("FL.music").build().ok()?;
+            let icon = builder.with_menu_on_left_click(false).with_tooltip("FL.music").build().ok()?;
             Some(Self { _icon: icon })
         }
     }

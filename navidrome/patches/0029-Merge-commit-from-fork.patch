@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kendall Garner <17521368+kgarner7@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 18:18:59 +0000
+Subject: [PATCH 29/51] Merge commit from fork
+
+* fix: add key size to storage use, migrate size
+
+The new size includes the size of the key.
+Additionally, migrate the DB to update the size to include key length.
+
+Not handled: DBs which are already over the size limit.
+
+* address feedback, include extended character tests
+
+* docs(plugins): note that keys count toward the kvstore maxSize
+
+---------
+
+Co-authored-by: Deluan <deluan@navidrome.org>
+(cherry picked from commit f4cc7339635a2558b93b1a2904a8f6f3c84e0136)
+---
+ plugins/README.md            |  2 +-
+ plugins/host_kvstore.go      |  3 ++-
+ plugins/host_kvstore_test.go | 48 +++++++++++++++++++++++++++---------
+ 3 files changed, 39 insertions(+), 14 deletions(-)
+
+diff --git a/plugins/README.md b/plugins/README.md
+index 1a3eaa72..e5e59ff6 100644
+--- a/plugins/README.md
++++ b/plugins/README.md
+@@ -519,7 +519,7 @@ Persistent key-value storage backed by SQLite. Survives server restarts. Each pl
+ }
+ ```
+ 
+-- `maxSize`: Maximum storage size (e.g., `"1MB"`, `"500KB"`). Default: 1MB
++- `maxSize`: Maximum storage size (e.g., `"1MB"`, `"500KB"`), counting the bytes of both keys and values. Default: 1MB
+ 
+ **Key constraints:** Maximum 256 bytes, must be valid UTF-8.
+ 
+diff --git a/plugins/host_kvstore.go b/plugins/host_kvstore.go
+index 2224b748..626a0948 100644
+--- a/plugins/host_kvstore.go
++++ b/plugins/host_kvstore.go
+@@ -102,6 +102,7 @@ func createKVStoreSchema(db *sql.DB) error {
+ 		)`,
+ 		`ALTER TABLE kvstore ADD COLUMN expires_at DATETIME DEFAULT NULL`,
+ 		`CREATE INDEX idx_kvstore_expires_at ON kvstore(expires_at)`,
++		`UPDATE kvstore SET size = length(CAST(key AS BLOB)) + length(value)`,
+ 	})
+ }
+ 
+@@ -142,7 +143,7 @@ func (s *kvstoreServiceImpl) setValue(ctx context.Context, key string, value []b
+ 		return fmt.Errorf("key exceeds maximum length of %d bytes", maxKeyLength)
+ 	}
+ 
+-	newValueSize := int64(len(value))
++	newValueSize := int64(len(key) + len(value))
+ 
+ 	// Get current size of this key (if it exists and not expired) to calculate delta
+ 	var oldSize int64
+diff --git a/plugins/host_kvstore_test.go b/plugins/host_kvstore_test.go
+index 99740914..e016e6ff 100644
+--- a/plugins/host_kvstore_test.go
++++ b/plugins/host_kvstore_test.go
+@@ -186,14 +186,14 @@ var _ = Describe("KVStoreService", func() {
+ 
+ 			used, err = service.GetStorageUsed(ctx)
+ 			Expect(err).ToNot(HaveOccurred())
+-			Expect(used).To(Equal(int64(5)))
++			Expect(used).To(Equal(int64(4 + 5)))
+ 
+ 			err = service.Set(ctx, "key2", []byte("67890"))
+ 			Expect(err).ToNot(HaveOccurred())
+ 
+ 			used, err = service.GetStorageUsed(ctx)
+ 			Expect(err).ToNot(HaveOccurred())
+-			Expect(used).To(Equal(int64(10)))
++			Expect(used).To(Equal(int64(4 + 4 + 5 + 5)))
+ 		})
+ 
+ 		It("updates storage when value is overwritten", func() {
+@@ -201,14 +201,14 @@ var _ = Describe("KVStoreService", func() {
+ 			Expect(err).ToNot(HaveOccurred())
+ 
+ 			used, _ := service.GetStorageUsed(ctx)
+-			Expect(used).To(Equal(int64(5)))
++			Expect(used).To(Equal(int64(4 + 5)))
+ 
+ 			// Overwrite with smaller value
+ 			err = service.Set(ctx, "key1", []byte("ab"))
+ 			Expect(err).ToNot(HaveOccurred())
+ 
+ 			used, _ = service.GetStorageUsed(ctx)
+-			Expect(used).To(Equal(int64(2)))
++			Expect(used).To(Equal(int64(4 + 2)))
+ 		})
+ 
+ 		It("decreases storage when key is deleted", func() {
+@@ -217,13 +217,13 @@ var _ = Describe("KVStoreService", func() {
+ 
+ 			used, err := service.GetStorageUsed(ctx)
+ 			Expect(err).ToNot(HaveOccurred())
+-			Expect(used).To(Equal(int64(10)))
++			Expect(used).To(Equal(int64(4 + 4 + 5 + 5)))
+ 
+ 			Expect(service.Delete(ctx, "key1")).To(Succeed())
+ 
+ 			used, err = service.GetStorageUsed(ctx)
+ 			Expect(err).ToNot(HaveOccurred())
+-			Expect(used).To(Equal(int64(5)))
++			Expect(used).To(Equal(int64(4 + 5)))
+ 		})
+ 
+ 		It("updates storage when value is overwritten with larger value", func() {
+@@ -231,14 +231,14 @@ var _ = Describe("KVStoreService", func() {
+ 			Expect(err).ToNot(HaveOccurred())
+ 
+ 			used, _ := service.GetStorageUsed(ctx)
+-			Expect(used).To(Equal(int64(2)))
++			Expect(used).To(Equal(int64(4 + 2)))
+ 
+ 			// Overwrite with larger value
+ 			err = service.Set(ctx, "key1", []byte("12345"))
+ 			Expect(err).ToNot(HaveOccurred())
+ 
+ 			used, _ = service.GetStorageUsed(ctx)
+-			Expect(used).To(Equal(int64(5)))
++			Expect(used).To(Equal(int64(4 + 5)))
+ 		})
+ 
+ 		It("restores correct size after service restart", func() {
+@@ -247,7 +247,7 @@ var _ = Describe("KVStoreService", func() {
+ 			Expect(service.Set(ctx, "key2", []byte("67890"))).To(Succeed())
+ 
+ 			used, _ := service.GetStorageUsed(ctx)
+-			Expect(used).To(Equal(int64(10)))
++			Expect(used).To(Equal(int64(4 + 4 + 5 + 5)))
+ 
+ 			// Close and reopen the service (simulating restart)
+ 			Expect(service.Close()).To(Succeed())
+@@ -259,7 +259,23 @@ var _ = Describe("KVStoreService", func() {
+ 			// Size should be restored from database
+ 			used, err = service2.GetStorageUsed(ctx)
+ 			Expect(err).ToNot(HaveOccurred())
+-			Expect(used).To(Equal(int64(10)))
++			Expect(used).To(Equal(int64(4 + 4 + 5 + 5)))
++		})
++
++		It("reports extended character size in key", func() {
++			err := service.Set(ctx, "ção", []byte("1234"))
++			Expect(err).ToNot(HaveOccurred())
++
++			used, _ := service.GetStorageUsed(ctx)
++			Expect(used).To(Equal(int64(5 + 4)))
++		})
++
++		It("reports extended character size in value", func() {
++			err := service.Set(ctx, "key", []byte("ção"))
++			Expect(err).ToNot(HaveOccurred())
++
++			used, _ := service.GetStorageUsed(ctx)
++			Expect(used).To(Equal(int64(3 + 5)))
+ 		})
+ 	})
+ 
+@@ -282,6 +298,14 @@ var _ = Describe("KVStoreService", func() {
+ 			err = service.Set(ctx, "big", almostFull)
+ 			Expect(err).ToNot(HaveOccurred())
+ 		})
++
++		It("rejects key and value when storage limit would be exceeded", func() {
++			almostFull := make([]byte, 900)
++			largeKey := strings.Repeat("a", 256)
++			err := service.Set(ctx, largeKey, almostFull)
++			Expect(err).To(HaveOccurred())
++			Expect(err.Error()).To(ContainSubstring("storage limit exceeded"))
++		})
+ 	})
+ 
+ 	Describe("Key Validation", func() {
+@@ -543,7 +567,7 @@ var _ = Describe("KVStoreService", func() {
+ 
+ 			used, err := service.GetStorageUsed(ctx)
+ 			Expect(err).ToNot(HaveOccurred())
+-			Expect(used).To(Equal(int64(5)))
++			Expect(used).To(Equal(int64(9 + 5)))
+ 		})
+ 	})
+ 
+@@ -586,7 +610,7 @@ var _ = Describe("KVStoreService", func() {
+ 			Expect(err).ToNot(HaveOccurred())
+ 
+ 			usedAfter, _ := service.GetStorageUsed(ctx)
+-			Expect(usedAfter).To(Equal(int64(4)))
++			Expect(usedAfter).To(Equal(int64(14 + 4)))
+ 		})
+ 
+ 		It("handles special LIKE characters in prefix", func() {

@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Tue, 22 Dec 2026 00:11:26 -0500
+Subject: [PATCH 34/51] fix(server): limit request body size on native REST and
+ ListenBrainz routes (#6814)
+
+(cherry picked from commit fe6d926d88799b87158b69758ba8e8e23826bd44)
+
+Adapted to v0.63.2: the limits wrap the repository constructors; the tests use the mock data store.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ adapters/listenbrainz/auth_router.go      |  7 +-
+ adapters/listenbrainz/auth_router_test.go | 13 ++++
+ server/nativeapi/native_api.go            | 35 ++++++++--
+ server/nativeapi/native_api_test.go       | 79 +++++++++++++++++++++++
+ server/nativeapi/playlists.go             | 14 ----
+ server/nativeapi/radios.go                |  4 +-
+ server/nativeapi/radios_test.go           |  9 +++
+ 7 files changed, 137 insertions(+), 24 deletions(-)
+ create mode 100644 server/nativeapi/native_api_test.go
+
+diff --git a/adapters/listenbrainz/auth_router.go b/adapters/listenbrainz/auth_router.go
+index 7cb9eb16..a2538cb5 100644
+--- a/adapters/listenbrainz/auth_router.go
++++ b/adapters/listenbrainz/auth_router.go
+@@ -2,7 +2,6 @@ package listenbrainz
+ 
+ import (
+ 	"context"
+-	"encoding/json"
+ 	"errors"
+ 	"net/http"
+ 
+@@ -73,14 +72,14 @@ func (s *Router) getLinkStatus(w http.ResponseWriter, r *http.Request) {
+ 	_ = rest.RespondWithJSON(w, http.StatusOK, resp)
+ }
+ 
++const maxLinkBody = 64 << 10
++
+ func (s *Router) link(w http.ResponseWriter, r *http.Request) {
+ 	type tokenPayload struct {
+ 		Token string `json:"token"`
+ 	}
+ 	var payload tokenPayload
+-	err := json.NewDecoder(r.Body).Decode(&payload)
+-	if err != nil {
+-		http.Error(w, err.Error(), http.StatusBadRequest)
++	if !server.DecodeJSONBody(w, r, maxLinkBody, &payload) {
+ 		return
+ 	}
+ 	if payload.Token == "" {
+diff --git a/adapters/listenbrainz/auth_router_test.go b/adapters/listenbrainz/auth_router_test.go
+index c3861799..f0a7f567 100644
+--- a/adapters/listenbrainz/auth_router_test.go
++++ b/adapters/listenbrainz/auth_router_test.go
+@@ -97,6 +97,19 @@ var _ = Describe("ListenBrainz Auth Router", func() {
+ 			Expect(resp.Code).To(Equal(http.StatusOK))
+ 			Expect(sk.KeyValue).To(Equal("tok-1"))
+ 		})
++
++		It("rejects a body over the size limit with 413 without reading all of it", func() {
++			httpClient.Res = http.Response{
++				Body:       io.NopCloser(bytes.NewBufferString(`{"code": 200, "message": "Token valid.", "user_name": "ListenBrainzUser", "valid": true}`)),
++				StatusCode: http.StatusOK,
++			}
++			body := strings.NewReader(`{"token":"` + strings.Repeat("x", 8<<20) + `"}`)
++			req = httptest.NewRequestWithContext(GinkgoT().Context(), http.MethodPut, "/listenbrainz/link", body)
++			r.link(resp, req)
++			Expect(body.Len()).To(BeNumerically(">", 0))
++			Expect(resp.Code).To(Equal(http.StatusRequestEntityTooLarge))
++			Expect(sk.KeyValue).To(BeEmpty())
++		})
+ 	})
+ 
+ 	Describe("unlink", func() {
+diff --git a/server/nativeapi/native_api.go b/server/nativeapi/native_api.go
+index 8664bc80..85c4cb3e 100644
+--- a/server/nativeapi/native_api.go
++++ b/server/nativeapi/native_api.go
+@@ -1,7 +1,10 @@
+ package nativeapi
+ 
+ import (
++	"bytes"
+ 	"context"
++	"errors"
++	"io"
+ 	"mime"
+ 	"net/http"
+ 	"strconv"
+@@ -96,6 +99,30 @@ func (api *Router) routes() http.Handler {
+ 	return r
+ }
+ 
++// maxRESTBody caps POST and PUT bodies of the REST resource routes. The largest is a share listing its items' ids.
++const maxRESTBody = 1 << 20
++
++// limitJSONBody buffers the body so an oversized one is a 413: deluan/rest answers any read error with 422.
++func limitJSONBody(limit func() int64) func(http.Handler) http.Handler {
++	return func(next http.Handler) http.Handler {
++		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit()))
++			if err != nil {
++				status := http.StatusBadRequest
++				if errors.As(err, new(*http.MaxBytesError)) {
++					status = http.StatusRequestEntityTooLarge
++				}
++				http.Error(w, err.Error(), status)
++				return
++			}
++			r.Body = io.NopCloser(bytes.NewReader(body))
++			next.ServeHTTP(w, r)
++		})
++	}
++}
++
++var limitRESTBody = limitJSONBody(func() int64 { return maxRESTBody })
++
+ func (api *Router) R(r chi.Router, pathPrefix string, model any, persistable bool) {
+ 	constructor := func(ctx context.Context) rest.Repository {
+ 		return api.ds.Resource(ctx, model)
+@@ -107,13 +134,13 @@ func (api *Router) RX(r chi.Router, pathPrefix string, constructor rest.Reposito
+ 	r.Route(pathPrefix, func(r chi.Router) {
+ 		r.Get("/", rest.GetAll(constructor))
+ 		if persistable {
+-			r.Post("/", rest.Post(constructor))
++			r.With(limitRESTBody).Post("/", rest.Post(constructor))
+ 		}
+ 		r.Route("/{id}", func(r chi.Router) {
+ 			r.Use(server.URLParamsMiddleware)
+ 			r.Get("/", rest.Get(constructor))
+ 			if persistable {
+-				r.Put("/", rest.Put(constructor))
++				r.With(limitRESTBody).Put("/", rest.Put(constructor))
+ 				r.Delete("/", rest.Delete(constructor))
+ 			}
+ 		})
+@@ -130,7 +157,7 @@ func (api *Router) addPlaylistRoute(r chi.Router) {
+ 
+ 	r.Route("/playlist", func(r chi.Router) {
+ 		r.Get("/", rest.GetAll(constructor))
+-		createJSON := limitPlaylistJSON(rest.Post(constructor))
++		createJSON := limitJSONBody(maxPlaylistJSONBody)(rest.Post(constructor))
+ 		r.Post("/", func(w http.ResponseWriter, r *http.Request) {
+ 			if mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mediaType == "application/json" {
+ 				createJSON.ServeHTTP(w, r)
+@@ -142,7 +169,7 @@ func (api *Router) addPlaylistRoute(r chi.Router) {
+ 		r.Route("/{id}", func(r chi.Router) {
+ 			r.Use(server.URLParamsMiddleware)
+ 			r.Get("/", rest.Get(constructor))
+-			r.With(limitPlaylistJSON).Put("/", rest.Put(constructor))
++			r.With(limitJSONBody(maxPlaylistJSONBody)).Put("/", rest.Put(constructor))
+ 			r.Delete("/", rest.Delete(constructor))
+ 			r.Post("/image", uploadPlaylistImage(api.playlists))
+ 			r.Delete("/image", deletePlaylistImage(api.playlists))
+diff --git a/server/nativeapi/native_api_test.go b/server/nativeapi/native_api_test.go
+new file mode 100644
+index 00000000..1a86f747
+--- /dev/null
++++ b/server/nativeapi/native_api_test.go
+@@ -0,0 +1,79 @@
++package nativeapi
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"time"
++
++	"github.com/navidrome/navidrome/conf"
++	"github.com/navidrome/navidrome/conf/configtest"
++	"github.com/navidrome/navidrome/consts"
++	"github.com/navidrome/navidrome/core/auth"
++	"github.com/navidrome/navidrome/model"
++	"github.com/navidrome/navidrome/server"
++	"github.com/navidrome/navidrome/tests"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++// countingReader records how many bytes the handler read from the request body.
++type countingReader struct {
++	r    io.Reader
++	read int64
++}
++
++func (c *countingReader) Read(p []byte) (int, error) {
++	n, err := c.r.Read(p)
++	c.read += int64(n)
++	return n, err
++}
++
++const oversizedBody = 8 << 20
++
++// expectOversizedRejected sends an oversizedBody-byte JSON body as user and expects a 413 without it being read in full.
++func expectOversizedRejected(router http.Handler, user model.User, method, path string) {
++	GinkgoHelper()
++	token, err := auth.CreateToken(&user)
++	Expect(err).ToNot(HaveOccurred())
++	prefix := `{"name":"`
++	body := &countingReader{r: io.MultiReader(strings.NewReader(prefix), bytes.NewReader(bytes.Repeat([]byte("x"), oversizedBody-len(prefix))))}
++	req := httptest.NewRequestWithContext(GinkgoT().Context(), method, path, body)
++	req.Header.Set(consts.UIAuthorizationHeader, "Bearer "+token)
++	req.Header.Set("Content-Type", "application/json")
++	w := httptest.NewRecorder()
++	router.ServeHTTP(w, req)
++	Expect(body.read).To(BeNumerically("<", oversizedBody))
++	Expect(w.Code).To(Equal(http.StatusRequestEntityTooLarge))
++}
++
++var _ = Describe("REST resource endpoints", func() {
++	var (
++		ctx    context.Context
++		router http.Handler
++		user   = model.User{ID: "user-1", UserName: "regular", IsAdmin: false, NewPassword: "pass"}
++	)
++
++	BeforeEach(func() {
++		ctx = GinkgoT().Context()
++		DeferCleanup(configtest.SetupConfig())
++		conf.Server.EnableSharing = false
++		conf.Server.SessionTimeout = time.Minute
++		ds := &tests.MockDataStore{}
++		auth.Init(ds)
++		Expect(ds.User(ctx).Put(&user)).To(Succeed())
++		router = server.JWTVerifier(New(ds, nil, nil, nil, tests.NewMockLibraryService(), tests.NewMockUserService(), nil, nil, nil))
++	})
++
++	DescribeTable("rejects a body over the size limit with 413 without reading all of it",
++		func(method, path string) {
++			expectOversizedRejected(router, user, method, path)
++		},
++		Entry("POST /player", http.MethodPost, "/player"),
++		Entry("PUT /player/{id}", http.MethodPut, "/player/p-1"),
++		Entry("PUT /user/{id}", http.MethodPut, "/user/user-1"),
++	)
++})
+diff --git a/server/nativeapi/playlists.go b/server/nativeapi/playlists.go
+index 58fb22f0..a6d9cb17 100644
+--- a/server/nativeapi/playlists.go
++++ b/server/nativeapi/playlists.go
+@@ -1,7 +1,6 @@
+ package nativeapi
+ 
+ import (
+-	"bytes"
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
+@@ -41,19 +40,6 @@ func maxPlaylistJSONBody() int64 { return playlists.MaxRequestBytes(4<<20, 64) }
+ // maxContainerIDs keeps album, artist and disc lists under SQLite's variable and expression-depth limits.
+ const maxContainerIDs = 500
+ 
+-// limitPlaylistJSON buffers the body so an oversized one is a 413: deluan/rest answers any read error with 422.
+-func limitPlaylistJSON(next http.Handler) http.Handler {
+-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPlaylistJSONBody()))
+-		if err != nil {
+-			writePlaylistError(w, err, http.StatusBadRequest)
+-			return
+-		}
+-		r.Body = io.NopCloser(bytes.NewReader(body))
+-		next.ServeHTTP(w, r)
+-	})
+-}
+-
+ type restHandler = func(rest.RepositoryConstructor, ...rest.Logger) http.HandlerFunc
+ 
+ func playlistTracksHandler(pls playlists.Playlists, handler restHandler, refreshSmartPlaylist func(*http.Request) bool) http.HandlerFunc {
+diff --git a/server/nativeapi/radios.go b/server/nativeapi/radios.go
+index 8608016a..241c6286 100644
+--- a/server/nativeapi/radios.go
++++ b/server/nativeapi/radios.go
+@@ -19,11 +19,11 @@ func (api *Router) addRadioRoute(r chi.Router) {
+ 	}
+ 	r.Route("/radio", func(r chi.Router) {
+ 		r.Get("/", rest.GetAll(constructor))
+-		r.Post("/", rest.Post(constructor))
++		r.With(limitRESTBody).Post("/", rest.Post(constructor))
+ 		r.Route("/{id}", func(r chi.Router) {
+ 			r.Use(server.URLParamsMiddleware)
+ 			r.Get("/", rest.Get(constructor))
+-			r.Put("/", rest.Put(constructor))
++			r.With(limitRESTBody).Put("/", rest.Put(constructor))
+ 			r.Delete("/", rest.Delete(constructor))
+ 			// Check admin before the image handlers touch the disk.
+ 			r.With(adminOnlyMiddleware).Route("/image", func(r chi.Router) {
+diff --git a/server/nativeapi/radios_test.go b/server/nativeapi/radios_test.go
+index a5650355..73a0b223 100644
+--- a/server/nativeapi/radios_test.go
++++ b/server/nativeapi/radios_test.go
+@@ -96,6 +96,15 @@ var _ = Describe("Radio Image Endpoints", func() {
+ 		Expect(uploader.calls).To(Equal([]string{"RemoveImage"}))
+ 		Expect(uploadedImage()).To(BeEmpty())
+ 	})
++
++	DescribeTable("rejects a body over the size limit with 413 without reading all of it",
++		func(user model.User, method, path string) {
++			expectOversizedRejected(router, user, method, path)
++		},
++		Entry("POST /radio as a regular user", regular, http.MethodPost, "/radio"),
++		Entry("PUT /radio/{id} as a regular user", regular, http.MethodPut, "/radio/rd-1"),
++		Entry("PUT /radio/{id} as an admin", admin, http.MethodPut, "/radio/rd-1"),
++	)
+ })
+ 
+ type fakeUploader struct {

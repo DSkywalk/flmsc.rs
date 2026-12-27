@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Sun, 20 Sep 2026 13:40:14 -0400
+Subject: [PATCH 11/51] fix(artwork): only use image files as local artwork
+ sources (#6180)
+
+* fix(playlists): limit local cover paths to images in owner's libraries
+
+A local #EXTALBUMARTURL path (absolute or file://) was only checked against the union of all
+libraries. The artwork resolver then opened it with no further check and served the bytes as the
+playlist cover, undecoded. Any user who can upload an M3U could read any file under any library
+root, including libraries they were not granted, through getCoverArt (GHSA-vwq6-xrw5-phpg).
+
+resolveImageURL now requires an image extension, and for uploaded playlists (no folder) the
+library holding the cover must pass the owner's HasLibraryAccess. Scanner and CLI imports keep
+the all-libraries check, since those files are admin-controlled.
+
+resolveLocalFile, used by every file-backed artwork source, now ignores paths without an image
+extension, which covers playlists stored before this fix that were not resolved yet. openOriginal
+refuses a stored file-backed row whose path is not an image, so the existing dangling path
+re-resolves it and the playlist falls back to the generated grid. No migration is needed.
+
+* fix(artwork): skip non-image files matched by folder cover patterns
+
+Album and disc folder sources opened any file in the folder's image list that matched a
+cover pattern, without checking its extension. openOriginal now refuses to serve file-backed
+rows whose path is not an image, so a stored row like that would be refused, re-resolved to
+the same file, and refused again on every view. The list comes from the scanner, which only
+records image files, but a database scanned where the OS mime table knows more image types
+than the serving process could still reach this.
+
+Both fromExternalFile variants now skip matches that are not image files, so the album falls
+back to its next source instead. Also correct the parser comment: a playlist without a folder
+can come from an API upload or from a CLI import of a file outside all libraries.
+
+* fix(artwork): check stored source type before using the resize cache
+
+The image-extension check for file-backed rows ran inside openOriginal, which the resize
+cache skips on a hit. Before the fix, a resized request for a playlist pointing at a non-image
+file cached the raw bytes, because a failed resize falls back to the original data. After the
+upgrade the same request still hit that entry and returned the file.
+
+serveHash now refuses a file-backed row whose path is not an image before calling serveSource,
+so both full-size and resized requests go through dangling and re-resolve the item. The stale
+cache entry is keyed by the old hash and is no longer reachable once the row changes.
+
+* test: register mime_types.yaml in test binaries
+
+Artwork resolution now skips candidates that are not image files, and model.IsImageFile answers
+from the process mime table. The server registers the extra image types from
+resources/mime_types.yaml through a conf hook, but a test binary only does that if it links
+conf/mime, so the artwork e2e suite fell back to the host table: .jxl resolves on macOS and
+Linux and does not on Windows, where the #5950 cover spec then found no source.
+
+tests.Init now imports conf/mime for its side effect, so every suite that loads the test config
+sees the same image types as the server.
+
+* fix(artwork): drop the image-file guard from the disc art reader
+
+The guard was added to both fromExternalFile variants, but disc artwork keeps no state row and
+is never queued, so it cannot hit the refuse-and-re-resolve loop the guard exists to prevent.
+The only case where it can fire is a real image whose extension this process's mime table does
+not know, and there it drops a disc cover that used to work. The album variant keeps the guard,
+since those resolutions are stored and re-served.
+
+(cherry picked from commit 8b4125267eda31c48c193776d8dc4653a2e5af48)
+
+Adapted to v0.63.2: there is no stored artwork here, so the check is in fromLocalFile, which opens the images of playlists, radios and artists.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/artwork/reader_playlist.go       |  4 ++--
+ core/artwork/sources.go               |  2 +-
+ core/artwork/sources_internal_test.go | 23 ++++++++++++++++++++
+ core/playlists/import_test.go         | 31 +++++++++++++++++++++++++++
+ core/playlists/parse_m3u.go           | 13 ++++++-----
+ tests/init_tests.go                   |  1 +
+ 6 files changed, 66 insertions(+), 8 deletions(-)
+
+diff --git a/core/artwork/reader_playlist.go b/core/artwork/reader_playlist.go
+index ac201a90..96f865f6 100644
+--- a/core/artwork/reader_playlist.go
++++ b/core/artwork/reader_playlist.go
+@@ -104,10 +104,10 @@ func (a *playlistArtworkReader) fromPlaylistExternalImage(ctx context.Context) s
+ }
+ 
+ // fromLocalFile returns a sourceFunc that opens the given local path.
+-// Returns (nil, "", nil) if path is empty — signalling "not found, try next source".
++// Returns (nil, "", nil) if path is empty or not an image — signalling "not found, try next source".
+ func fromLocalFile(path string) sourceFunc {
+ 	return func() (io.ReadCloser, string, error) {
+-		if path == "" {
++		if path == "" || !model.IsImageFile(path) {
+ 			return nil, "", nil
+ 		}
+ 		f, err := os.Open(path)
+diff --git a/core/artwork/sources.go b/core/artwork/sources.go
+index 04a9257f..58d583f7 100644
+--- a/core/artwork/sources.go
++++ b/core/artwork/sources.go
+@@ -62,7 +62,7 @@ func fromExternalFile(ctx context.Context, libFS fs.FS, files []string, pattern
+ 				log.Warn(ctx, "Error matching cover art file to pattern", "pattern", pattern, "file", file)
+ 				continue
+ 			}
+-			if !match {
++			if !match || !model.IsImageFile(name) {
+ 				continue
+ 			}
+ 			f, err := libFS.Open(file)
+diff --git a/core/artwork/sources_internal_test.go b/core/artwork/sources_internal_test.go
+index 4282575a..47b9a26e 100644
+--- a/core/artwork/sources_internal_test.go
++++ b/core/artwork/sources_internal_test.go
+@@ -6,6 +6,7 @@ import (
+ 	"io"
+ 	"io/fs"
+ 	"os"
++	"path/filepath"
+ 	"testing/fstest"
+ 
+ 	. "github.com/onsi/ginkgo/v2"
+@@ -48,6 +49,28 @@ var _ = Describe("fromExternalFile", func() {
+ 		Expect(b).To(Equal([]byte("a")))
+ 		Expect(path).To(Equal("a/cover.jpg"))
+ 	})
++
++	It("skips a matching file that is not an image", func() {
++		fsys := fstest.MapFS{
++			"a/cover.ini": &fstest.MapFile{Data: []byte("password=secret")},
++			"a/cover.jpg": &fstest.MapFile{Data: []byte("a")},
++		}
++		f := fromExternalFile(GinkgoT().Context(), fsys, []string{"a/cover.ini", "a/cover.jpg"}, "cover.*")
++		r, path, err := f()
++		Expect(err).ToNot(HaveOccurred())
++		defer r.Close()
++		Expect(path).To(Equal("a/cover.jpg"))
++	})
++})
++
++var _ = Describe("fromLocalFile", func() {
++	It("never opens a file that is not an image", func() {
++		path := filepath.Join(GinkgoT().TempDir(), "config.ini")
++		Expect(os.WriteFile(path, []byte("password=secret"), 0600)).To(Succeed())
++		r, _, err := fromLocalFile(path)()
++		Expect(err).ToNot(HaveOccurred())
++		Expect(r).To(BeNil())
++	})
+ })
+ 
+ var _ = Describe("fromTag", func() {
+diff --git a/core/playlists/import_test.go b/core/playlists/import_test.go
+index f2866fb6..87165d82 100644
+--- a/core/playlists/import_test.go
++++ b/core/playlists/import_test.go
+@@ -234,6 +234,24 @@ var _ = Describe("Playlists - Import", func() {
+ 				Expect(pls.ExternalImageURL).To(BeEmpty())
+ 			})
+ 
++			It("rejects #EXTALBUMARTURL pointing at a non-image file inside the library", func() {
++				tmpDir := GinkgoT().TempDir()
++				Expect(os.WriteFile(filepath.Join(tmpDir, "config.ini"), []byte("password=secret"), 0600)).To(Succeed())
++
++				m3u := "#EXTALBUMARTURL:config.ini\ntest.mp3\n"
++				plsFile := filepath.Join(tmpDir, "test.m3u")
++				Expect(os.WriteFile(plsFile, []byte(m3u), 0600)).To(Succeed())
++
++				mockLibRepo.SetData([]model.Library{{ID: 1, Path: tmpDir}})
++				ds.MockedMediaFile = &mockedMediaFileFromListRepo{data: []string{"test.mp3"}}
++				ps = playlists.NewPlaylists(ds, core.NewImageUploadService())
++
++				plsFolder := &model.Folder{ID: "1", LibraryID: 1, LibraryPath: tmpDir, Path: "", Name: ""}
++				pls, err := ps.ImportFromFolder(ctx, plsFolder, "test.m3u")
++				Expect(err).ToNot(HaveOccurred())
++				Expect(pls.ExternalImageURL).To(BeEmpty())
++			})
++
+ 			It("ignores HTTP #EXTALBUMARTURL when EnableM3UExternalAlbumArt is false", func() {
+ 				conf.Server.EnableM3UExternalAlbumArt = false
+ 
+@@ -872,6 +890,19 @@ var _ = Describe("Playlists - Import", func() {
+ 			Expect(pls.ExternalImageURL).To(BeEmpty())
+ 		})
+ 
++		DescribeTable("restricts a local #EXTALBUMARTURL to the owner's libraries",
++			func(imageURL, expected string) {
++				ctx = request.WithUser(ctx, model.User{ID: "123", Libraries: model.Libraries{{ID: 1, Path: "/music"}}})
++				repo.data = []string{"tests/test.mp3"}
++				m3u := "#EXTALBUMARTURL:" + imageURL + "\n/music/tests/test.mp3\n"
++				pls, err := ps.ImportM3U(ctx, strings.NewReader(m3u))
++				Expect(err).ToNot(HaveOccurred())
++				Expect(pls.ExternalImageURL).To(Equal(expected))
++			},
++			Entry("accepts a library the owner can access", "file:///music/cover.jpg", filepath.Clean("/music/cover.jpg")),
++			Entry("ignores a library the owner cannot access", "file:///new/cover.jpg", ""),
++		)
++
+ 		// Fullwidth characters (e.g., ＡＢＣＤ) are not handled by SQLite's NOCASE collation,
+ 		// so we need exact matching for non-ASCII characters.
+ 		It("matches fullwidth characters exactly (SQLite NOCASE limitation)", func() {
+diff --git a/core/playlists/parse_m3u.go b/core/playlists/parse_m3u.go
+index a64c337c..45f8c5f9 100644
+--- a/core/playlists/parse_m3u.go
++++ b/core/playlists/parse_m3u.go
+@@ -14,6 +14,7 @@ import (
+ 	"github.com/navidrome/navidrome/conf"
+ 	"github.com/navidrome/navidrome/log"
+ 	"github.com/navidrome/navidrome/model"
++	"github.com/navidrome/navidrome/model/request"
+ 	"github.com/navidrome/navidrome/utils/slice"
+ 	"golang.org/x/text/unicode/norm"
+ )
+@@ -36,7 +37,8 @@ func (s *playlists) parseM3U(ctx context.Context, pls *model.Playlist, folder *m
+ 				continue
+ 			}
+ 			if after, ok := strings.CutPrefix(line, "#EXTALBUMARTURL:"); ok {
+-				pls.ExternalImageURL = resolveImageURL(after, folder, resolver.matcher)
++				owner, _ := request.UserFrom(ctx)
++				pls.ExternalImageURL = resolveImageURL(after, folder, resolver.matcher, owner)
+ 				continue
+ 			}
+ 			// Skip empty lines and extended info
+@@ -286,7 +288,7 @@ func (r *pathResolver) resolvePaths(ctx context.Context, folder *model.Folder, l
+ // HTTP(S) URLs are stored as-is (gated by EnableM3UExternalAlbumArt).
+ // Local paths (file://, absolute, or relative) are resolved to an absolute path
+ // and validated against known library boundaries via matcher.
+-func resolveImageURL(value string, folder *model.Folder, matcher *libraryMatcher) string {
++func resolveImageURL(value string, folder *model.Folder, matcher *libraryMatcher, owner model.User) string {
+ 	value = strings.TrimSpace(value)
+ 	if value == "" {
+ 		return ""
+@@ -302,12 +304,13 @@ func resolveImageURL(value string, folder *model.Folder, matcher *libraryMatcher
+ 
+ 	// Resolve to local absolute path
+ 	localPath, ok := resolveLocalPath(value, folder)
+-	if !ok {
++	if !ok || !model.IsImageFile(localPath) {
+ 		return ""
+ 	}
+ 
+-	// Validate path is within a known library
+-	if libID, _ := matcher.findLibraryForPath(localPath); libID == 0 {
++	lib, ok := matcher.findLibrary(localPath)
++	// A playlist without a folder (API upload, or CLI import from outside all libraries) may only use the owner's libraries.
++	if !ok || (folder == nil && !owner.HasLibraryAccess(lib.ID)) {
+ 		return ""
+ 	}
+ 	return localPath
+diff --git a/tests/init_tests.go b/tests/init_tests.go
+index 582ad95f..1c9d4131 100644
+--- a/tests/init_tests.go
++++ b/tests/init_tests.go
+@@ -8,6 +8,7 @@ import (
+ 	"testing"
+ 
+ 	"github.com/navidrome/navidrome/conf"
++	_ "github.com/navidrome/navidrome/conf/mime" // registers mime_types.yaml, so tests see the same image types as the server
+ 	"github.com/navidrome/navidrome/log"
+ )
+ 

@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: FL.music
-Source: https://github.com/DSkywalk/flmsc-desktop
+Source: https://github.com/DSkywalk/flmsc.rs
 Comment: Written again in Rust from a version of Feishin
  (https://github.com/jeffvli/feishin), and with its look.
 

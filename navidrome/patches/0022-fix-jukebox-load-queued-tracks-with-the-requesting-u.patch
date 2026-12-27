@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Deluan <deluan@navidrome.org>
+Date: Fri, 20 Nov 2026 13:51:57 -0500
+Subject: [PATCH 22/51] fix(jukebox): load queued tracks with the requesting
+ user's context
+
+jukeboxControl add and set loaded tracks with the context the playback
+service started with, which has no user. Tracks from libraries the user
+has no access to could then be added to the queue.
+
+Tracks are now loaded with the request context, and set loads them
+before it clears the queue, so an unknown id leaves the queue as it was.
+The queue is shared by all jukebox users, so the loading user's stars,
+rating, play count and bookmark are dropped from queued tracks.
+
+Signed-off-by: Deluan <deluan@navidrome.org>
+(cherry picked from commit afaabcba920ef8b61aacbd619c4d3c319a535cb5)
+
+Adapted to v0.63.2: the tests build the router the way this version does.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/playback/device.go                  |  31 ++++--
+ core/playback/playbackserver.go          |   9 +-
+ server/e2e/e2e_suite_test.go             |  11 +-
+ server/e2e/subsonic_multilibrary_test.go | 130 +++++++++++++++++++++++
+ 4 files changed, 162 insertions(+), 19 deletions(-)
+
+diff --git a/core/playback/device.go b/core/playback/device.go
+index fd08b340..bca776f5 100644
+--- a/core/playback/device.go
++++ b/core/playback/device.go
+@@ -92,12 +92,16 @@ func (pd *playbackDevice) Status(ctx context.Context) (DeviceStatus, error) {
+ func (pd *playbackDevice) Set(ctx context.Context, ids []string) (DeviceStatus, error) {
+ 	log.Debug(ctx, "Processing Set action", "ids", ids, "device", pd)
+ 
+-	_, err := pd.Clear(ctx)
++	items, err := pd.loadMediaFiles(ctx, ids)
+ 	if err != nil {
++		return DeviceStatus{}, err
++	}
++	if _, err = pd.Clear(ctx); err != nil {
+ 		log.Error(ctx, "error setting tracks", ids)
+ 		return pd.getStatus(), err
+ 	}
+-	return pd.Add(ctx, ids)
++	pd.PlaybackQueue.Add(items)
++	return pd.getStatus(), nil
+ }
+ 
+ func (pd *playbackDevice) Start(ctx context.Context) (DeviceStatus, error) {
+@@ -178,23 +182,30 @@ func (pd *playbackDevice) Skip(ctx context.Context, index int, offset int) (Devi
+ 
+ func (pd *playbackDevice) Add(ctx context.Context, ids []string) (DeviceStatus, error) {
+ 	log.Debug(ctx, "Processing Add action", "ids", ids, "device", pd)
+-	if len(ids) < 1 {
+-		return pd.getStatus(), nil
++	items, err := pd.loadMediaFiles(ctx, ids)
++	if err != nil {
++		return DeviceStatus{}, err
+ 	}
++	pd.PlaybackQueue.Add(items)
+ 
+-	items := model.MediaFiles{}
++	return pd.getStatus(), nil
++}
+ 
++// loadMediaFiles must use the caller's ctx, so the repository applies that user's library access.
++func (pd *playbackDevice) loadMediaFiles(ctx context.Context, ids []string) (model.MediaFiles, error) {
++	items := make(model.MediaFiles, 0, len(ids))
+ 	for _, id := range ids {
+-		mf, err := pd.ParentPlaybackServer.GetMediaFile(id)
++		mf, err := pd.ParentPlaybackServer.GetMediaFile(ctx, id)
+ 		if err != nil {
+-			return DeviceStatus{}, err
++			return nil, err
+ 		}
+ 		log.Debug(ctx, "Found mediafile: "+mf.Path)
++		// The queue is shared by all jukebox users, so drop the loading user's own play data.
++		mf.Annotations = model.Annotations{AverageRating: mf.AverageRating}
++		mf.Bookmarkable = model.Bookmarkable{}
+ 		items = append(items, *mf)
+ 	}
+-	pd.PlaybackQueue.Add(items)
+-
+-	return pd.getStatus(), nil
++	return items, nil
+ }
+ 
+ func (pd *playbackDevice) Clear(ctx context.Context) (DeviceStatus, error) {
+diff --git a/core/playback/playbackserver.go b/core/playback/playbackserver.go
+index 7dd02dcb..da6d90fb 100644
+--- a/core/playback/playbackserver.go
++++ b/core/playback/playbackserver.go
+@@ -18,11 +18,10 @@ import (
+ type PlaybackServer interface {
+ 	Run(ctx context.Context) error
+ 	GetDeviceForUser(user string) (*playbackDevice, error)
+-	GetMediaFile(id string) (*model.MediaFile, error)
++	GetMediaFile(ctx context.Context, id string) (*model.MediaFile, error)
+ }
+ 
+ type playbackServer struct {
+-	ctx             *context.Context
+ 	datastore       model.DataStore
+ 	playbackDevices []playbackDevice
+ }
+@@ -36,8 +35,6 @@ func GetInstance(ds model.DataStore) PlaybackServer {
+ 
+ // Run starts the playback server which serves request until canceled using the given context
+ func (ps *playbackServer) Run(ctx context.Context) error {
+-	ps.ctx = &ctx
+-
+ 	devices, err := ps.initDeviceStatus(ctx, conf.Server.Jukebox.Devices, conf.Server.Jukebox.Default)
+ 	if err != nil {
+ 		return err
+@@ -110,8 +107,8 @@ func (ps *playbackServer) getDefaultDevice() (*playbackDevice, error) {
+ }
+ 
+ // GetMediaFile retrieves the MediaFile given by the id parameter
+-func (ps *playbackServer) GetMediaFile(id string) (*model.MediaFile, error) {
+-	return ps.datastore.MediaFile(*ps.ctx).Get(id)
++func (ps *playbackServer) GetMediaFile(ctx context.Context, id string) (*model.MediaFile, error) {
++	return ps.datastore.MediaFile(ctx).Get(id)
+ }
+ 
+ // GetDeviceForUser returns the audio playback device for the given user. As of now this is but only the default device.
+diff --git a/server/e2e/e2e_suite_test.go b/server/e2e/e2e_suite_test.go
+index ac4aaa5f..a2d60465 100644
+--- a/server/e2e/e2e_suite_test.go
++++ b/server/e2e/e2e_suite_test.go
+@@ -525,12 +525,17 @@ func setupTestDB() {
+ 	ds = &tests.MockDataStore{RealDS: persistence.New(db.Db())}
+ 	auth.Init(ds)
+ 
+-	// Create the Subsonic Router with real DS, streamer spy, and real Decider
+ 	streamerSpy = &spyStreamer{}
++	router = newRouter(nil)
++}
++
++// newRouter builds a Subsonic Router with real DS, streamer spy, and real Decider.
++// Call it after any config change the routes depend on, such as Jukebox.Enabled.
++func newRouter(pb playback.PlaybackServer) *subsonic.Router {
+ 	decider := stream.NewTranscodeDecider(ds, noopFFmpeg{})
+ 	s := scanner.New(ctx, ds, artwork.NoopCacheWarmer(), events.NoopBroker(),
+ 		playlists.NewPlaylists(ds, core.NewImageUploadService()), metrics.NewNoopInstance())
+-	router = subsonic.New(
++	return subsonic.New(
+ 		ds,
+ 		noopArtwork{},
+ 		streamerSpy,
+@@ -542,7 +547,7 @@ func setupTestDB() {
+ 		playlists.NewPlaylists(ds, core.NewImageUploadService()),
+ 		scrobbler.NewPlayTracker(ds, events.NoopBroker(), nil),
+ 		core.NewShare(ds),
+-		playback.PlaybackServer(nil),
++		pb,
+ 		metrics.NewNoopInstance(),
+ 		lyrics.NewLyrics(ds, nil),
+ 		decider,
+diff --git a/server/e2e/subsonic_multilibrary_test.go b/server/e2e/subsonic_multilibrary_test.go
+index 9ab7f3ef..991a96da 100644
+--- a/server/e2e/subsonic_multilibrary_test.go
++++ b/server/e2e/subsonic_multilibrary_test.go
+@@ -1,20 +1,27 @@
+ package e2e
+ 
+ import (
++	"context"
+ 	"fmt"
++	"net/http/httptest"
++	"sync"
+ 	"testing/fstest"
+ 
+ 	"github.com/Masterminds/squirrel"
+ 	"github.com/navidrome/navidrome/conf"
++	"github.com/navidrome/navidrome/conf/configtest"
+ 	"github.com/navidrome/navidrome/core"
+ 	"github.com/navidrome/navidrome/core/artwork"
+ 	"github.com/navidrome/navidrome/core/metrics"
++	"github.com/navidrome/navidrome/core/playback"
+ 	"github.com/navidrome/navidrome/core/playlists"
+ 	"github.com/navidrome/navidrome/core/storage/storagetest"
+ 	"github.com/navidrome/navidrome/model"
+ 	"github.com/navidrome/navidrome/scanner"
+ 	"github.com/navidrome/navidrome/server/events"
++	"github.com/navidrome/navidrome/server/subsonic"
+ 	"github.com/navidrome/navidrome/server/subsonic/responses"
++	"github.com/navidrome/navidrome/utils/slice"
+ 	. "github.com/onsi/ginkgo/v2"
+ 	. "github.com/onsi/gomega"
+ )
+@@ -272,6 +279,117 @@ var _ = Describe("Multi-Library Support", Ordered, func() {
+ 		})
+ 	})
+ 
++	Describe("jukeboxControl - library filtering", Ordered, func() {
++		var jukebox *subsonic.Router
++		var lib1SongIDs []string
++		var lib2SongID string
++
++		songIDsIn := func(libID int) []string {
++			GinkgoHelper()
++			mfs, err := ds.MediaFile(ctx).GetAll(model.QueryOptions{
++				Filters: squirrel.Eq{"media_file.library_id": libID},
++				Sort:    "id",
++			})
++			Expect(err).ToNot(HaveOccurred())
++			Expect(mfs).ToNot(BeEmpty())
++			return slice.Map(mfs, func(mf model.MediaFile) string { return mf.ID })
++		}
++
++		jukeboxReq := func(user model.User, params ...string) *responses.Subsonic {
++			GinkgoHelper()
++			w := httptest.NewRecorder()
++			jukebox.ServeHTTP(w, buildReq(user, "jukeboxControl", params...))
++			return parseJSONResponse(w)
++		}
++
++		queuedIDs := func() []string {
++			GinkgoHelper()
++			resp := jukeboxReq(adminWithLibs, "action", "get")
++			Expect(resp.Status).To(Equal(responses.StatusOK))
++			return slice.Map(resp.JukeboxPlaylist.Entry, func(e responses.Child) string { return e.Id })
++		}
++
++		BeforeAll(func() {
++			DeferCleanup(configtest.SetupConfig())
++			conf.Server.Jukebox.Enabled = true
++			conf.Server.Jukebox.AdminOnly = false
++			conf.Server.Jukebox.Devices = nil
++			conf.Server.Jukebox.Default = ""
++
++			// The service ctx carries no user, like the one the server starts the playback service with.
++			base, cancel := context.WithCancel(GinkgoT().Context())
++			svcCtx := &readyCtx{Context: base, ready: make(chan struct{})}
++			pb := playback.GetInstance(ds)
++			done := make(chan struct{})
++			go func() {
++				defer close(done)
++				_ = pb.Run(svcCtx)
++			}()
++			DeferCleanup(func() {
++				cancel()
++				Eventually(done).Should(BeClosed())
++			})
++			Eventually(svcCtx.ready).Should(BeClosed())
++
++			jukebox = newRouter(pb)
++			lib1SongIDs = songIDsIn(lib.ID)
++			lib2SongID = songIDsIn(lib2.ID)[0]
++		})
++
++		BeforeEach(func() {
++			Expect(jukeboxReq(adminWithLibs, "action", "clear").Status).To(Equal(responses.StatusOK))
++		})
++
++		It("adds a song from a library the user can access", func() {
++			resp := jukeboxReq(userLib1Only, "action", "add", "id", lib1SongIDs[0])
++
++			Expect(resp.Status).To(Equal(responses.StatusOK))
++			Expect(queuedIDs()).To(Equal([]string{lib1SongIDs[0]}))
++		})
++
++		It("refuses to add a song from a library the user cannot access", func() {
++			resp := jukeboxReq(userLib1Only, "action", "add", "id", lib2SongID)
++
++			Expect(resp.Status).To(Equal(responses.StatusFailed))
++			Expect(resp.Error.Code).To(Equal(responses.ErrorDataNotFound))
++			Expect(queuedIDs()).To(BeEmpty())
++		})
++
++		It("refuses a set with a song from a library the user cannot access, and keeps the queue", func() {
++			Expect(jukeboxReq(userLib1Only, "action", "add", "id", lib1SongIDs[0]).Status).To(Equal(responses.StatusOK))
++
++			resp := jukeboxReq(userLib1Only, "action", "set", "id", lib1SongIDs[1], "id", lib2SongID)
++
++			Expect(resp.Status).To(Equal(responses.StatusFailed))
++			Expect(resp.Error.Code).To(Equal(responses.ErrorDataNotFound))
++			Expect(queuedIDs()).To(Equal([]string{lib1SongIDs[0]}))
++		})
++
++		It("does not show the queuing user's play data to other jukebox users", func() {
++			songID := lib1SongIDs[0]
++			Expect(doReqWithUser(adminWithLibs, "star", "id", songID).Status).To(Equal(responses.StatusOK))
++			Expect(doReqWithUser(adminWithLibs, "setRating", "id", songID, "rating", "5").Status).To(Equal(responses.StatusOK))
++			Expect(doReqWithUser(adminWithLibs, "scrobble", "id", songID, "submission", "true").Status).To(Equal(responses.StatusOK))
++			Expect(jukeboxReq(adminWithLibs, "action", "set", "id", songID).Status).To(Equal(responses.StatusOK))
++
++			resp := jukeboxReq(userLib1Only, "action", "get")
++
++			Expect(resp.Status).To(Equal(responses.StatusOK))
++			Expect(resp.JukeboxPlaylist.Entry).To(HaveLen(1))
++			entry := resp.JukeboxPlaylist.Entry[0]
++			Expect(entry.Starred).To(BeNil())
++			Expect(entry.UserRating).To(BeZero())
++			Expect(entry.PlayCount).To(BeZero())
++		})
++
++		It("adds a song from the second library for a user with access to it", func() {
++			resp := jukeboxReq(adminWithLibs, "action", "set", "id", lib2SongID)
++
++			Expect(resp.Status).To(Equal(responses.StatusOK))
++			Expect(queuedIDs()).To(Equal([]string{lib2SongID}))
++		})
++	})
++
+ 	Describe("Library access control", func() {
+ 		It("returns error when non-admin user requests inaccessible library", func() {
+ 			resp := doReqWithUser(userLib1Only, "getArtists", "musicFolderId", fmt.Sprintf("%d", lib2.ID))
+@@ -312,3 +430,15 @@ var _ = Describe("Multi-Library Support", Ordered, func() {
+ 		})
+ 	})
+ })
++
++// readyCtx closes ready when Run first waits on Done, which happens after Run has set up its devices.
++type readyCtx struct {
++	context.Context
++	ready chan struct{}
++	once  sync.Once
++}
++
++func (c *readyCtx) Done() <-chan struct{} {
++	c.once.Do(func() { close(c.ready) })
++	return c.Context.Done()
++}

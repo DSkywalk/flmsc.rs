@@ -1,0 +1,499 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Sat, 28 Nov 2026 12:59:28 -0500
+Subject: [PATCH 24/51] Merge commit from fork
+
+* fix(server): check admin before changing a radio image
+
+The radio image upload and delete handlers wrote or removed the file first,
+and only then called Radio().Put, which refuses non-admin users. A regular
+user got a 403, but the image file was already replaced or deleted.
+
+Both /radio/{id}/image routes now use adminOnlyMiddleware, so the check runs
+before the handlers touch the disk. Admin upload and delete work as before.
+
+* fix(server): keep radio REST writes from setting the uploaded image path
+
+The radio REST create and update wrote every field from the request body,
+including uploaded_image. That value is later joined to the artwork folder
+and removed on image delete or replace, so a value like ../../file pointed
+at any file the server can remove.
+
+Radio Save now drops the client id and uploaded image. Update writes only
+name, stream_url and home_page_url, and also clears the uploaded image,
+because put inserts the full row when the id does not exist.
+
+model.UploadedImagePath now returns an empty path for any name that is not a
+plain file name, so values already stored are harmless for radios, artists
+and playlists. SetImage refuses a generated name that fails the same check,
+and the artist image cleanup skips empty paths.
+
+* refactor(server): simplify the radio image path checks
+
+Update now has a single Put call, using slice.Filter over the allowed
+columns. The two radio image routes share one adminOnlyMiddleware group.
+isPlainFileName drops a redundant empty check, since filepath.IsLocal
+already rejects it. The route test reuses createAuthenticatedRequest.
+Comments are shorter. No behavior change.
+
+* test(server): run the radio image specs on the real test database
+
+Master replaced the shared repository fakes with a per-suite database,
+so the specs no longer built after the rebase.
+
+(cherry picked from commit fb93a4cfac95a674d3e0aaa7ccb030834c80f2ae)
+
+Adapted to v0.63.2: the images are saved by core.ImageUploadService here, and the tests use the test repositories of this version.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/image_upload.go                 |   3 +
+ core/image_upload_test.go            |  11 +++
+ model/image.go                       |  10 ++-
+ model/image_test.go                  |  44 ++++++++++
+ persistence/artist_repository.go     |   3 +
+ persistence/radio_repository.go      |  25 ++++--
+ persistence/radio_repository_test.go |  87 ++++++++++++++++++
+ server/nativeapi/radios.go           |   7 +-
+ server/nativeapi/radios_test.go      | 127 +++++++++++++++++++++++++++
+ 9 files changed, 304 insertions(+), 13 deletions(-)
+ create mode 100644 model/image_test.go
+ create mode 100644 server/nativeapi/radios_test.go
+
+diff --git a/core/image_upload.go b/core/image_upload.go
+index c2432b64..021cd366 100644
+--- a/core/image_upload.go
++++ b/core/image_upload.go
+@@ -26,6 +26,9 @@ func NewImageUploadService() ImageUploadService {
+ func (s *imageUploadService) SetImage(ctx context.Context, entityType string, entityID string, name string, oldPath string, reader io.Reader, ext string) (string, error) {
+ 	filename := imageFilename(entityID, name, ext)
+ 	absPath := model.UploadedImagePath(entityType, filename)
++	if absPath == "" {
++		return "", fmt.Errorf("invalid image file name %q", filename)
++	}
+ 
+ 	if err := os.MkdirAll(filepath.Dir(absPath), 0755); err != nil {
+ 		return "", fmt.Errorf("creating image directory: %w", err)
+diff --git a/core/image_upload_test.go b/core/image_upload_test.go
+index 265f60a9..6dceb6f1 100644
+--- a/core/image_upload_test.go
++++ b/core/image_upload_test.go
+@@ -63,6 +63,17 @@ var _ = Describe("ImageUploadService", func() {
+ 			Expect(newPath).To(BeAnExistingFile())
+ 		})
+ 
++		It("refuses an id that would put the file outside the artwork folder", func() {
++			oldFile := filepath.Join(tmpDir, "artwork", "radio", "rd-1_old.png")
++			Expect(os.MkdirAll(filepath.Dir(oldFile), 0755)).To(Succeed())
++			Expect(os.WriteFile(oldFile, []byte("old"), 0600)).To(Succeed())
++
++			_, err := svc.SetImage(context.Background(), consts.EntityRadio, "../../evil", "", oldFile, strings.NewReader("data"), ".png")
++			Expect(err).To(HaveOccurred())
++			Expect(filepath.Join(tmpDir, "evil.png")).ToNot(BeAnExistingFile())
++			Expect(oldFile).To(BeAnExistingFile())
++		})
++
+ 		It("ignores missing old file without error", func() {
+ 			ctx := context.Background()
+ 			reader := strings.NewReader("data")
+diff --git a/model/image.go b/model/image.go
+index 30307fce..5539612d 100644
+--- a/model/image.go
++++ b/model/image.go
+@@ -7,11 +7,15 @@ import (
+ 	"github.com/navidrome/navidrome/consts"
+ )
+ 
+-// UploadedImagePath returns the absolute filesystem path for a manually uploaded
+-// entity cover image. Returns empty string if filename is empty.
++// UploadedImagePath returns the absolute filesystem path for a manually uploaded entity cover
++// image. It returns "" unless filename is a plain file name, so it can't leave the artwork folder.
+ func UploadedImagePath(entityType, filename string) string {
+-	if filename == "" {
++	if !isPlainFileName(filename) {
+ 		return ""
+ 	}
+ 	return filepath.Join(conf.Server.DataFolder.String(), consts.ArtworkFolder, entityType, filename)
+ }
++
++func isPlainFileName(name string) bool {
++	return name != "." && filepath.IsLocal(name) && filepath.Base(name) == name
++}
+diff --git a/model/image_test.go b/model/image_test.go
+new file mode 100644
+index 00000000..1ff4ce9e
+--- /dev/null
++++ b/model/image_test.go
+@@ -0,0 +1,44 @@
++package model_test
++
++import (
++	"path/filepath"
++	"runtime"
++
++	"github.com/navidrome/navidrome/conf"
++	"github.com/navidrome/navidrome/consts"
++	"github.com/navidrome/navidrome/model"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++var _ = Describe("UploadedImagePath", func() {
++	BeforeEach(func() {
++		conf.Server.DataFolder = conf.NewDir("/data")
++	})
++
++	It("joins a plain file name under the entity's artwork folder", func() {
++		Expect(model.UploadedImagePath(consts.EntityArtist, "ar-1_name.png")).
++			To(Equal(filepath.Join("/data", "artwork", "artist", "ar-1_name.png")))
++	})
++
++	DescribeTable("returns empty for names that are not a plain file name",
++		func(name string) {
++			Expect(model.UploadedImagePath(consts.EntityRadio, name)).To(BeEmpty())
++		},
++		Entry("empty", ""),
++		Entry("current dir", "."),
++		Entry("parent dir", ".."),
++		Entry("parent traversal", "../../navidrome.db"),
++		Entry("traversal that comes back", "../radio/x.png"),
++		Entry("sub folder", "sub/x.png"),
++		Entry("absolute path", "/etc/passwd.png"),
++	)
++
++	It("rejects backslash paths on Windows", func() {
++		if runtime.GOOS != "windows" {
++			Skip("backslash is a plain file name character outside Windows")
++		}
++		Expect(model.UploadedImagePath(consts.EntityRadio, `..\..\navidrome.db`)).To(BeEmpty())
++		Expect(model.UploadedImagePath(consts.EntityRadio, `C:\x.png`)).To(BeEmpty())
++	})
++})
+diff --git a/persistence/artist_repository.go b/persistence/artist_repository.go
+index 68cca91a..ce23fa24 100644
+--- a/persistence/artist_repository.go
++++ b/persistence/artist_repository.go
+@@ -366,6 +366,9 @@ func (r *artistRepository) purgeEmpty() error {
+ 	log.Debug(r.ctx, "Cleaning up artist images", "totalImages", len(imageFiles))
+ 	for _, filename := range imageFiles {
+ 		path := model.UploadedImagePath(consts.EntityArtist, filename)
++		if path == "" {
++			continue
++		}
+ 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+ 			log.Warn(r.ctx, "Failed to remove artist image during GC", "path", path, err)
+ 		}
+diff --git a/persistence/radio_repository.go b/persistence/radio_repository.go
+index a073643d..f150801b 100644
+--- a/persistence/radio_repository.go
++++ b/persistence/radio_repository.go
+@@ -2,13 +2,14 @@ package persistence
+ 
+ import (
+ 	"context"
+-	"errors"
++	"slices"
+ 	"time"
+ 
+ 	. "github.com/Masterminds/squirrel"
+ 	"github.com/deluan/rest"
+ 	"github.com/navidrome/navidrome/model"
+ 	"github.com/navidrome/navidrome/model/id"
++	"github.com/navidrome/navidrome/utils/slice"
+ 	"github.com/pocketbase/dbx"
+ )
+ 
+@@ -95,29 +96,37 @@ func (r *radioRepository) ReadAll(options ...rest.QueryOptions) (any, error) {
+ 	return r.GetAll(r.parseRestOptions(r.ctx, options...))
+ }
+ 
++// radioRESTColumns are the only columns a REST client may write. The others are server-managed.
++var radioRESTColumns = []string{"name", "stream_url", "home_page_url"}
++
+ func (r *radioRepository) Save(entity any) (string, error) {
+ 	t := entity.(*model.Radio)
+ 	if !r.isPermitted() {
+ 		return "", rest.ErrPermissionDenied
+ 	}
++	t.ID, t.UploadedImage = "", ""
+ 	err := r.Put(t)
+-	if errors.Is(err, model.ErrNotFound) {
+-		return "", rest.ErrNotFound
+-	}
+ 	return t.ID, err
+ }
+ 
++// Update clears the uploaded image too, because put inserts the full row for an unknown id.
+ func (r *radioRepository) Update(id string, entity any, cols ...string) error {
+ 	t := entity.(*model.Radio)
+ 	t.ID = id
++	t.UploadedImage = ""
+ 	if !r.isPermitted() {
+ 		return rest.ErrPermissionDenied
+ 	}
+-	err := r.Put(t)
+-	if errors.Is(err, model.ErrNotFound) {
+-		return rest.ErrNotFound
++	if len(cols) == 0 {
++		cols = radioRESTColumns
+ 	}
+-	return err
++	allowed := slice.Filter(cols, func(c string) bool {
++		return slices.Contains(radioRESTColumns, toSnakeCase(c))
++	})
++	if len(allowed) == 0 {
++		return nil
++	}
++	return r.Put(t, allowed...)
+ }
+ 
+ var _ model.RadioRepository = (*radioRepository)(nil)
+diff --git a/persistence/radio_repository_test.go b/persistence/radio_repository_test.go
+index 05628ca4..c3a18856 100644
+--- a/persistence/radio_repository_test.go
++++ b/persistence/radio_repository_test.go
+@@ -108,6 +108,93 @@ var _ = Describe("RadioRepository", func() {
+ 				Expect(all[2].StreamUrl).To(Equal("https://example.com:4533/app"))
+ 			})
+ 		})
++
++		Describe("Update", func() {
++			It("only writes the columns sent by the client", func() {
++				radio := radioWithHomePage
++				radio.UploadedImage = "cover.png"
++				Expect(repo.Put(&radio)).To(Succeed())
++
++				Expect(repo.(*radioRepository).Update(radio.ID, &model.Radio{Name: "Renamed"}, "name")).To(Succeed())
++
++				item, err := repo.Get(radio.ID)
++				Expect(err).ToNot(HaveOccurred())
++				Expect(item.Name).To(Equal("Renamed"))
++				Expect(item.UploadedImage).To(Equal("cover.png"))
++				Expect(item.StreamUrl).To(Equal(radio.StreamUrl))
++				Expect(item.HomePageUrl).To(Equal(radio.HomePageUrl))
++			})
++
++			Context("when the client sends an uploaded image", func() {
++				var radio model.Radio
++				planted := model.Radio{Name: "Renamed", StreamUrl: "https://example.com/new", UploadedImage: "../../navidrome.db"}
++
++				BeforeEach(func() {
++					radio = radioWithHomePage
++					radio.UploadedImage = "cover.png"
++					Expect(repo.Put(&radio)).To(Succeed())
++				})
++
++				It("ignores it when listed with other columns", func() {
++					Expect(repo.(*radioRepository).Update(radio.ID, new(planted), "name", "uploadedImage")).To(Succeed())
++
++					item, err := repo.Get(radio.ID)
++					Expect(err).ToNot(HaveOccurred())
++					Expect(item.Name).To(Equal("Renamed"))
++					Expect(item.UploadedImage).To(Equal("cover.png"))
++				})
++
++				It("changes nothing when it is the only column", func() {
++					Expect(repo.(*radioRepository).Update(radio.ID, new(planted), "uploadedImage")).To(Succeed())
++
++					item, err := repo.Get(radio.ID)
++					Expect(err).ToNot(HaveOccurred())
++					Expect(item.Name).To(Equal(radio.Name))
++					Expect(item.UploadedImage).To(Equal("cover.png"))
++				})
++
++				It("ignores it when no columns are listed", func() {
++					Expect(repo.(*radioRepository).Update(radio.ID, new(planted))).To(Succeed())
++
++					item, err := repo.Get(radio.ID)
++					Expect(err).ToNot(HaveOccurred())
++					Expect(item.Name).To(Equal("Renamed"))
++					Expect(item.StreamUrl).To(Equal("https://example.com/new"))
++					Expect(item.UploadedImage).To(Equal("cover.png"))
++				})
++
++				It("does not store it when the update creates a new radio", func() {
++					Expect(repo.(*radioRepository).Update("new-radio-id", new(planted), "name", "streamUrl", "uploadedImage")).To(Succeed())
++
++					item, err := repo.Get("new-radio-id")
++					Expect(err).ToNot(HaveOccurred())
++					Expect(item.Name).To(Equal("Renamed"))
++					Expect(item.UploadedImage).To(BeEmpty())
++				})
++			})
++		})
++
++		Describe("Save", func() {
++			It("creates a new radio without the client's id or uploaded image", func() {
++				id, err := repo.(*radioRepository).Save(&model.Radio{
++					ID:            radioWithHomePage.ID,
++					Name:          "Created",
++					StreamUrl:     "https://example.com/created",
++					UploadedImage: "../../navidrome.db",
++				})
++				Expect(err).ToNot(HaveOccurred())
++				Expect(id).ToNot(Equal(radioWithHomePage.ID))
++
++				item, err := repo.Get(id)
++				Expect(err).ToNot(HaveOccurred())
++				Expect(item.Name).To(Equal("Created"))
++				Expect(item.UploadedImage).To(BeEmpty())
++
++				existing, err := repo.Get(radioWithHomePage.ID)
++				Expect(err).ToNot(HaveOccurred())
++				Expect(existing.Name).To(Equal(radioWithHomePage.Name))
++			})
++		})
+ 	})
+ 
+ 	Describe("Regular User", func() {
+diff --git a/server/nativeapi/radios.go b/server/nativeapi/radios.go
+index 701c6c92..8608016a 100644
+--- a/server/nativeapi/radios.go
++++ b/server/nativeapi/radios.go
+@@ -25,8 +25,11 @@ func (api *Router) addRadioRoute(r chi.Router) {
+ 			r.Get("/", rest.Get(constructor))
+ 			r.Put("/", rest.Put(constructor))
+ 			r.Delete("/", rest.Delete(constructor))
+-			r.Post("/image", api.uploadRadioImage())
+-			r.Delete("/image", api.deleteRadioImage())
++			// Check admin before the image handlers touch the disk.
++			r.With(adminOnlyMiddleware).Route("/image", func(r chi.Router) {
++				r.Post("/", api.uploadRadioImage())
++				r.Delete("/", api.deleteRadioImage())
++			})
+ 		})
+ 	})
+ }
+diff --git a/server/nativeapi/radios_test.go b/server/nativeapi/radios_test.go
+new file mode 100644
+index 00000000..a5650355
+--- /dev/null
++++ b/server/nativeapi/radios_test.go
+@@ -0,0 +1,127 @@
++package nativeapi
++
++import (
++	"bytes"
++	"context"
++	"image"
++	"image/png"
++	"io"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"time"
++
++	"github.com/navidrome/navidrome/conf"
++	"github.com/navidrome/navidrome/conf/configtest"
++	"github.com/navidrome/navidrome/core/auth"
++	"github.com/navidrome/navidrome/model"
++	"github.com/navidrome/navidrome/server"
++	"github.com/navidrome/navidrome/tests"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++var _ = Describe("Radio Image Endpoints", func() {
++	var (
++		ctx      context.Context
++		ds       model.DataStore
++		router   http.Handler
++		uploader *fakeUploader
++		admin    = model.User{ID: "admin-1", UserName: "admin", IsAdmin: true, NewPassword: "pass"}
++		regular  = model.User{ID: "user-1", UserName: "regular", IsAdmin: false, NewPassword: "pass"}
++	)
++
++	BeforeEach(func() {
++		ctx = GinkgoT().Context()
++		DeferCleanup(configtest.SetupConfig())
++		conf.Server.EnableArtworkUpload = true
++		conf.Server.EnableSharing = false
++		conf.Server.SessionTimeout = time.Minute
++
++		ds = &tests.MockDataStore{}
++		auth.Init(ds)
++		Expect(ds.User(ctx).Put(&admin)).To(Succeed())
++		Expect(ds.User(ctx).Put(&regular)).To(Succeed())
++		ds.Radio(ctx).(*tests.MockedRadioRepo).Data = map[string]*model.Radio{
++			"rd-1": {ID: "rd-1", Name: "Radio", StreamUrl: "http://radio", UploadedImage: "rd-1_Radio.png"},
++		}
++
++		uploader = &fakeUploader{}
++		nativeRouter := New(ds, nil, nil, nil, tests.NewMockLibraryService(), tests.NewMockUserService(), nil, nil, uploader)
++		router = server.JWTVerifier(nativeRouter)
++	})
++
++	uploadedImage := func() string {
++		GinkgoHelper()
++		radio, err := ds.Radio(ctx).Get("rd-1")
++		Expect(err).ToNot(HaveOccurred())
++		return radio.UploadedImage
++	}
++
++	send := func(user model.User, method string) *httptest.ResponseRecorder {
++		token, err := auth.CreateToken(&user)
++		Expect(err).ToNot(HaveOccurred())
++		body, contentType := pngUploadBody()
++		req := createAuthenticatedRequest(method, "/radio/rd-1/image", body, token)
++		req.Header.Set("Content-Type", contentType)
++		w := httptest.NewRecorder()
++		router.ServeHTTP(w, req)
++		return w
++	}
++
++	DescribeTable("refuses regular users before touching the image",
++		func(method string) {
++			w := send(regular, method)
++
++			Expect(w.Code).To(Equal(http.StatusForbidden))
++			Expect(uploader.calls).To(BeEmpty())
++			Expect(uploadedImage()).To(Equal("rd-1_Radio.png"))
++		},
++		Entry("upload", http.MethodPost),
++		Entry("delete", http.MethodDelete),
++	)
++
++	It("lets an admin upload a new image", func() {
++		w := send(admin, http.MethodPost)
++
++		Expect(w.Code).To(Equal(http.StatusOK))
++		Expect(uploader.calls).To(Equal([]string{"SetImage"}))
++		Expect(uploadedImage()).To(Equal("new.png"))
++	})
++
++	It("lets an admin delete the image", func() {
++		w := send(admin, http.MethodDelete)
++
++		Expect(w.Code).To(Equal(http.StatusOK))
++		Expect(uploader.calls).To(Equal([]string{"RemoveImage"}))
++		Expect(uploadedImage()).To(BeEmpty())
++	})
++})
++
++type fakeUploader struct {
++	calls []string
++}
++
++func (f *fakeUploader) SetImage(_ context.Context, _, _, _, _ string, _ io.Reader, _ string) (string, error) {
++	f.calls = append(f.calls, "SetImage")
++	return "new.png", nil
++}
++
++func (f *fakeUploader) RemoveImage(_ context.Context, _ string) error {
++	f.calls = append(f.calls, "RemoveImage")
++	return nil
++}
++
++func pngUploadBody() (*bytes.Buffer, string) {
++	var img bytes.Buffer
++	Expect(png.Encode(&img, image.NewRGBA(image.Rect(0, 0, 1, 1)))).To(Succeed())
++
++	var body bytes.Buffer
++	mw := multipart.NewWriter(&body)
++	part, err := mw.CreateFormFile("image", "cover.png")
++	Expect(err).ToNot(HaveOccurred())
++	_, err = part.Write(img.Bytes())
++	Expect(err).ToNot(HaveOccurred())
++	Expect(mw.Close()).To(Succeed())
++	return &body, mw.FormDataContentType()
++}

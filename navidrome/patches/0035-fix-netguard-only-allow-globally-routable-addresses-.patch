@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Tue, 22 Dec 2026 10:06:41 -0500
+Subject: [PATCH 35/51] fix(netguard): only allow globally routable addresses
+ (#6813)
+
+(cherry picked from commit 18f994f6e3ff9df160de988670ba7e7b960e742b)
+
+Adapted to v0.63.2: this version has no allowed-hosts section in the README.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ plugins/host_httpclient_test.go | 10 ++++--
+ plugins/host_netguard_test.go   |  4 +++
+ utils/httpclient/httpclient.go  |  4 +--
+ utils/netguard/netguard.go      | 56 +++++++++++++++++++++++++++++++--
+ utils/netguard/netguard_test.go | 37 ++++++++++++++++++++++
+ 5 files changed, 103 insertions(+), 8 deletions(-)
+
+diff --git a/plugins/host_httpclient_test.go b/plugins/host_httpclient_test.go
+index bedea709..09664963 100644
+--- a/plugins/host_httpclient_test.go
++++ b/plugins/host_httpclient_test.go
+@@ -146,7 +146,7 @@ var _ = Describe("httpServiceImpl", func() {
+ 			// but it should NOT fail with a "private/loopback" error
+ 			_, err := svc.Send(context.Background(), host.HTTPRequest{
+ 				Method:    "GET",
+-				URL:       "http://203.0.113.1:1/test", // TEST-NET-3, non-routable but not private
++				URL:       "http://93.184.216.34:1/test",
+ 				TimeoutMs: 100,
+ 			})
+ 			// Should get a network error, not a permission error
+@@ -644,10 +644,14 @@ var _ = Describe("isPrivateOrLoopback", func() {
+ 		Expect(isPrivateOrLoopback("::")).To(BeTrue())
+ 	})
+ 
++	It("should detect documentation ranges, which are not globally routable", func() {
++		Expect(isPrivateOrLoopback("203.0.113.1")).To(BeTrue())
++		Expect(isPrivateOrLoopback("2001:db8::1")).To(BeTrue())
++	})
++
+ 	It("should allow public IPs", func() {
+ 		Expect(isPrivateOrLoopback("8.8.8.8")).To(BeFalse())
+-		Expect(isPrivateOrLoopback("203.0.113.1")).To(BeFalse())
+-		Expect(isPrivateOrLoopback("2001:db8::1")).To(BeFalse())
++		Expect(isPrivateOrLoopback("2606:4700:4700::1111")).To(BeFalse())
+ 	})
+ 
+ 	It("should allow non-IP hostnames (DNS names)", func() {
+diff --git a/plugins/host_netguard_test.go b/plugins/host_netguard_test.go
+index 1b515a13..31f4f02a 100644
+--- a/plugins/host_netguard_test.go
++++ b/plugins/host_netguard_test.go
+@@ -18,6 +18,10 @@ var _ = Describe("host_netguard", func() {
+ 		Entry("blocks IPv6 loopback with a zone", nil, "[::1%lo]:80", false),
+ 		// Go's dialer reports an IPv4-mapped address with a zone in this form.
+ 		Entry("blocks IPv4 loopback with a zone", nil, "127.0.0.1%lo:80", false),
++		Entry("blocks CGNAT", nil, "100.64.0.1:80", false),
++		Entry("blocks a 6to4 address that embeds loopback", nil, "[2002:7f00:1::]:80", false),
++		Entry("blocks a NAT64 address that embeds cloud metadata", nil, "[64:ff9b::a9fe:a9fe]:80", false),
++		Entry("allows public IPv4", nil, "93.184.216.34:443", true),
+ 		Entry("allows public IPv6 with a zone", nil, "[2606:4700:4700::1111%eth0]:443", true),
+ 		Entry("allows a zoned address covered by a CIDR entry", []string{"fe80::/10"}, "[fe80::1%eth0]:80", true),
+ 		Entry("allows a zoned address listed with its zone", []string{"fe80::1%eth0"}, "[fe80::1%eth0]:80", true),
+diff --git a/utils/httpclient/httpclient.go b/utils/httpclient/httpclient.go
+index b0e7b568..2e243670 100644
+--- a/utils/httpclient/httpclient.go
++++ b/utils/httpclient/httpclient.go
+@@ -44,8 +44,8 @@ var proxyFunc = http.ProxyFromEnvironment
+ 
+ type proxyAddrKey struct{}
+ 
+-// NewExternal is New for URLs from untrusted sources: it refuses to dial private, loopback,
+-// link-local and unspecified addresses, except those covered by allowed.
++// NewExternal is New for URLs from untrusted sources: it refuses to dial addresses that are not
++// globally routable, except those covered by allowed.
+ func NewExternal(timeout time.Duration, allowed ...netip.Prefix) *http.Client {
+ 	t := http.DefaultTransport.(*http.Transport).Clone()
+ 	t.Proxy = proxyFunc
+diff --git a/utils/netguard/netguard.go b/utils/netguard/netguard.go
+index 43d80ecc..4f078c95 100644
+--- a/utils/netguard/netguard.go
++++ b/utils/netguard/netguard.go
+@@ -6,14 +6,64 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/netip"
++	"slices"
+ 	"syscall"
+ )
+ 
+ var ErrPrivateAddress = errors.New("dial to private/loopback address blocked")
+ 
+-// IsPrivateIP reports whether ip is loopback, private, link-local or unspecified.
++var (
++	globalIPv6 = netip.MustParsePrefix("2000::/3")
++	sixToFour  = netip.MustParsePrefix("2002::/16")
++	nat64      = netip.MustParsePrefix("64:ff9b::/96")
++
++	// nonGlobal lists the IANA special-purpose blocks that are not globally reachable. It blocks each
++	// block whole, including its few global anycast exceptions (such as 192.0.0.9), so it fails closed.
++	nonGlobal = []netip.Prefix{
++		netip.MustParsePrefix("0.0.0.0/8"),
++		netip.MustParsePrefix("10.0.0.0/8"),
++		netip.MustParsePrefix("100.64.0.0/10"),
++		netip.MustParsePrefix("127.0.0.0/8"),
++		netip.MustParsePrefix("169.254.0.0/16"),
++		netip.MustParsePrefix("172.16.0.0/12"),
++		netip.MustParsePrefix("192.0.0.0/24"),
++		netip.MustParsePrefix("192.0.2.0/24"),
++		netip.MustParsePrefix("192.88.99.0/24"),
++		netip.MustParsePrefix("192.168.0.0/16"),
++		netip.MustParsePrefix("198.18.0.0/15"),
++		netip.MustParsePrefix("198.51.100.0/24"),
++		netip.MustParsePrefix("203.0.113.0/24"),
++		netip.MustParsePrefix("224.0.0.0/3"),
++		netip.MustParsePrefix("2001::/23"),
++		netip.MustParsePrefix("2001:db8::/32"),
++		netip.MustParsePrefix("3fff::/20"),
++	}
++)
++
++// IsPrivateIP reports whether ip is anything but a globally routable unicast address, judging
++// 6to4 and NAT64 addresses by the IPv4 address they carry. An invalid ip counts as private.
+ func IsPrivateIP(ip net.IP) bool {
+-	return ip.IsLoopback() || ip.IsUnspecified() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
++	addr, ok := netip.AddrFromSlice(ip)
++	return !ok || isPrivateAddr(addr.Unmap())
++}
++
++func isPrivateAddr(addr netip.Addr) bool {
++	addr = embeddedIPv4(addr)
++	if addr.Is6() && !globalIPv6.Contains(addr) {
++		return true
++	}
++	return slices.ContainsFunc(nonGlobal, func(p netip.Prefix) bool { return p.Contains(addr) })
++}
++
++func embeddedIPv4(addr netip.Addr) netip.Addr {
++	b := addr.As16()
++	switch {
++	case sixToFour.Contains(addr):
++		return netip.AddrFrom4([4]byte(b[2:6]))
++	case nat64.Contains(addr):
++		return netip.AddrFrom4([4]byte(b[12:16]))
++	}
++	return addr
+ }
+ 
+ // DialControl returns a net.Dialer Control hook that rejects private addresses not covered by allowed.
+@@ -25,7 +75,7 @@ func DialControl(allowed ...netip.Prefix) func(network, address string, c syscal
+ 			return fmt.Errorf("%w: unparseable address %q: %w", ErrPrivateAddress, address, err)
+ 		}
+ 		addr := ap.Addr().Unmap()
+-		if !IsPrivateIP(addr.AsSlice()) {
++		if !isPrivateAddr(addr.WithZone("")) {
+ 			return nil
+ 		}
+ 		for _, p := range allowed {
+diff --git a/utils/netguard/netguard_test.go b/utils/netguard/netguard_test.go
+index 73320422..0bd88afb 100644
+--- a/utils/netguard/netguard_test.go
++++ b/utils/netguard/netguard_test.go
+@@ -27,7 +27,37 @@ var _ = Describe("netguard", func() {
+ 		Entry("link-local multicast", "224.0.0.1", true),
+ 		Entry("IPv4 unspecified", "0.0.0.0", true),
+ 		Entry("IPv6 unspecified", "::", true),
++		Entry("CGNAT shared address space", "100.64.0.1", true),
++		Entry("CGNAT upper bound", "100.127.255.255", true),
++		Entry("this-network block", "0.1.2.3", true),
++		Entry("IETF protocol assignments", "192.0.0.8", true),
++		Entry("IPv4 documentation", "192.0.2.1", true),
++		Entry("IPv4 documentation TEST-NET-2", "198.51.100.1", true),
++		Entry("IPv4 documentation TEST-NET-3", "203.0.113.1", true),
++		Entry("6to4 relay anycast", "192.88.99.1", true),
++		Entry("benchmarking", "198.18.0.1", true),
++		Entry("IPv4 multicast", "239.1.2.3", true),
++		Entry("IPv4 reserved", "240.0.0.1", true),
++		Entry("IPv4 broadcast", "255.255.255.255", true),
++		Entry("6to4 embedding loopback", "2002:7f00:1::", true),
++		Entry("6to4 embedding cloud metadata", "2002:a9fe:a9fe::", true),
++		Entry("6to4 embedding CGNAT", "2002:6440:1::", true),
++		Entry("Teredo", "2001:0:4136:e378:8000:63bf:80ff:fffe", true),
++		Entry("NAT64 embedding cloud metadata", "64:ff9b::a9fe:a9fe", true),
++		Entry("NAT64 embedding loopback", "64:ff9b::7f00:1", true),
++		Entry("NAT64 local-use prefix", "64:ff9b:1::a9fe:a9fe", true),
++		Entry("IPv4-compatible IPv6 loopback", "::127.0.0.1", true),
++		Entry("IPv6 discard prefix", "100::1", true),
++		Entry("IPv6 documentation", "2001:db8::1", true),
++		Entry("IPv6 documentation 3fff::/20", "3fff::1", true),
++		Entry("IPv6 site-local", "fec0::1", true),
++		Entry("IPv6 global multicast", "ff0e::1", true),
++		Entry("unparseable address", "garbage", true),
+ 		Entry("public IPv4", "93.184.216.34", false),
++		Entry("public IPv4 next to CGNAT", "100.128.0.1", false),
++		Entry("6to4 embedding a public IPv4", "2002:5db8:d822::1", false),
++		Entry("NAT64 embedding a public IPv4", "64:ff9b::5db8:d822", false),
++		Entry("public IPv6 near Teredo", "2001:4860:4860::8888", false),
+ 		Entry("172.32.x is outside the private block", "172.32.0.1", false),
+ 		Entry("public IPv6", "2606:4700:4700::1111", false),
+ 	)
+@@ -40,6 +70,13 @@ var _ = Describe("netguard", func() {
+ 			}
+ 		})
+ 
++		It("rejects addresses that are not globally routable", func() {
++			control := netguard.DialControl()
++			for _, addr := range []string{"100.64.0.1:80", "198.18.0.1:80", "[2002:7f00:1::]:80", "[64:ff9b::a9fe:a9fe]:80", "[64:ff9b:1::a9fe:a9fe]:80", "[2001:0:4136:e378:8000:63bf:80ff:fffe]:80"} {
++				Expect(control("tcp", addr, nil)).To(MatchError(netguard.ErrPrivateAddress), addr)
++			}
++		})
++
+ 		It("allows public addresses", func() {
+ 			control := netguard.DialControl()
+ 			Expect(control("tcp", "93.184.216.34:443", nil)).To(Succeed())

@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Tue, 1 Dec 2026 10:28:29 -0500
+Subject: [PATCH 30/51] fix(plugins): block truncate and create on read-only
+ library mounts (#6601)
+
+(cherry picked from commit 10d70f2953c289e8ee979d24ab26069bc39833b4)
+---
+ plugins/sandbox_fs.go                 | 15 +++++++++-
+ plugins/sandbox_fs_test.go            | 41 +++++++++++++++++++++++++++
+ plugins/testdata/test-library/main.go | 15 +++++++++-
+ 3 files changed, 69 insertions(+), 2 deletions(-)
+
+diff --git a/plugins/sandbox_fs.go b/plugins/sandbox_fs.go
+index 57bba85a..bcb14b97 100644
+--- a/plugins/sandbox_fs.go
++++ b/plugins/sandbox_fs.go
+@@ -110,6 +110,19 @@ func (j jailedFS) Utimens(path string, atim, mtim int64) experimentalsys.Errno {
+ 	return j.fs.Utimens(path, atim, mtim)
+ }
+ 
++// readOnlyFS also refuses the open flags that change a file opened only for
++// reading, which sysfs.ReadFS lets through.
++type readOnlyFS struct {
++	*sysfs.ReadFS
++}
++
++func (r readOnlyFS) OpenFile(path string, flag experimentalsys.Oflag, perm fs.FileMode) (experimentalsys.File, experimentalsys.Errno) {
++	if flag&(experimentalsys.O_CREAT|experimentalsys.O_TRUNC) != 0 {
++		return nil, experimentalsys.EROFS
++	}
++	return r.ReadFS.OpenFile(path, flag, perm)
++}
++
+ // mount is a host directory exposed to a plugin at guestPath.
+ type mount struct {
+ 	hostPath  string
+@@ -149,7 +162,7 @@ func buildFSConfig(mounts []mount) wazero.FSConfig {
+ 	for _, m := range mounts {
+ 		var mounted experimentalsys.FS = jailedFS{fs: sysfs.DirFS(m.hostPath)}
+ 		if m.readOnly {
+-			mounted = &sysfs.ReadFS{FS: mounted}
++			mounted = readOnlyFS{&sysfs.ReadFS{FS: mounted}}
+ 		}
+ 		cfg = cfg.(sysfs.FSConfig).WithSysFSMount(mounted, m.guestPath)
+ 	}
+diff --git a/plugins/sandbox_fs_test.go b/plugins/sandbox_fs_test.go
+index ea033283..1964ddd2 100644
+--- a/plugins/sandbox_fs_test.go
++++ b/plugins/sandbox_fs_test.go
+@@ -157,6 +157,47 @@ var _ = Describe("Plugin filesystem sandbox", Ordered, ContinueOnFailure, func()
+ 	})
+ })
+ 
++var _ = Describe("Plugin filesystem sandbox with read-only access", Ordered, ContinueOnFailure, func() {
++	var manager *Manager
++	var libraryDir string
++
++	BeforeAll(func() {
++		tmpDir := GinkgoT().TempDir()
++		libraryDir = filepath.Join(tmpDir, "music-library")
++		Expect(os.MkdirAll(libraryDir, 0755)).To(Succeed())
++		Expect(os.WriteFile(filepath.Join(libraryDir, "track.mp3"), []byte("audio"), 0600)).To(Succeed())
++
++		manager = startSandboxManager(tmpDir, libraryDir, func(p *model.Plugin) { p.AllLibraries = true })
++	})
++
++	call := func(op, file string) sandboxOutput {
++		GinkgoHelper()
++		return callSandbox(manager, sandboxInput{Operation: op, MountPoint: toPluginMountPoint(1), FilePath: file})
++	}
++
++	It("can read library files", func() {
++		out := call("read_file", "track.mp3")
++
++		Expect(out.Error).To(BeNil())
++		Expect(out.FileContent).To(Equal("audio"))
++	})
++
++	It("cannot write library files", func() {
++		Expect(call("write_file", "new.txt").Error).ToNot(BeNil())
++		Expect(filepath.Join(libraryDir, "new.txt")).ToNot(BeAnExistingFile())
++	})
++
++	It("cannot truncate a library file by opening it for reading", func() {
++		Expect(call("truncate_file", "track.mp3").Error).ToNot(BeNil())
++		Expect(os.ReadFile(filepath.Join(libraryDir, "track.mp3"))).To(BeEquivalentTo("audio"))
++	})
++
++	It("cannot create a library file by opening it for reading", func() {
++		Expect(call("create_file", "planted.txt").Error).ToNot(BeNil())
++		Expect(filepath.Join(libraryDir, "planted.txt")).ToNot(BeAnExistingFile())
++	})
++})
++
+ var _ = Describe("Plugin filesystem sandbox without library access", Ordered, func() {
+ 	var manager *Manager
+ 	var libraryDir string
+diff --git a/plugins/testdata/test-library/main.go b/plugins/testdata/test-library/main.go
+index e83c9aec..790ec604 100644
+--- a/plugins/testdata/test-library/main.go
++++ b/plugins/testdata/test-library/main.go
+@@ -14,7 +14,7 @@ import (
+ 
+ // TestLibraryInput is the input for nd_test_library callback.
+ type TestLibraryInput struct {
+-	Operation  string `json:"operation"` // "get_library", "get_all_libraries", "read_file", "list_dir", "write_file", "symlink"
++	Operation  string `json:"operation"` // "get_library", "get_all_libraries", "read_file", "list_dir", "write_file", "symlink", "truncate_file", "create_file"
+ 	LibraryID  int32  `json:"library_id,omitempty"`
+ 	MountPoint string `json:"mount_point,omitempty"` // For filesystem operations
+ 	FilePath   string `json:"file_path,omitempty"`   // For read_file operation (relative to mount point)
+@@ -112,6 +112,19 @@ func ndTestLibrary() int32 {
+ 		pdk.OutputJSON(TestLibraryOutput{})
+ 		return 0
+ 
++	case "truncate_file", "create_file":
++		// Opens for reading only, with a flag that still changes the file
++		flag := map[string]int{"truncate_file": os.O_TRUNC, "create_file": os.O_CREATE}[input.Operation]
++		f, err := os.OpenFile(filepath.Join(input.MountPoint, input.FilePath), os.O_RDONLY|flag, 0600)
++		if err != nil {
++			errStr := err.Error()
++			pdk.OutputJSON(TestLibraryOutput{Error: &errStr})
++			return 0
++		}
++		f.Close()
++		pdk.OutputJSON(TestLibraryOutput{})
++		return 0
++
+ 	default:
+ 		errStr := "unknown operation: " + input.Operation
+ 		pdk.OutputJSON(TestLibraryOutput{Error: &errStr})

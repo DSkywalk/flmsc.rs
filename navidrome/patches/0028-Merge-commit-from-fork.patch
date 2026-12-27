@@ -1,0 +1,516 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Sun, 29 Nov 2026 12:55:13 -0500
+Subject: [PATCH 28/51] Merge commit from fork
+
+* fix(persistence): bind user and playlist ids as SQL arguments
+
+The bookmark join, both playlist-track annotation joins and the smart
+playlist refresh pasted ids into the SQL text, so an id with a quote broke
+the query. Pass them as bound arguments instead, as withAnnotation already
+does.
+
+Creating a user through the REST API now always gets a server-generated id,
+the same as playlists. Before, a client-sent id was stored as is, and an id
+that matched an existing user updated that user instead.
+
+* fix(persistence): do not create a user when updating an unknown id
+
+PUT /api/user/{id} with an id that did not exist inserted a new user with
+that id, so a client could still pick a user id. Return not found instead.
+
+* fix(persistence): do not let clients pick radio and transcoding ids
+
+PUT /api/radio/{id} and PUT /api/transcoding/{id} with an unknown id
+inserted a new row with that id, and POST /api/transcoding kept the id the
+client sent. Updates of unknown ids now return not found, and new
+transcodings get a server-generated id, the same as users and radios.
+
+* fix(core): do not let clients pick library ids on create
+
+POST /api/library with an id updated the existing library with that id, or
+inserted a new one with it. Clear the id so the database assigns it.
+
+The three update-only checks share one requireRow helper, a count by id,
+instead of loading the full row.
+
+(cherry picked from commit 5bcd989bc80dd7dd316c6d98dcfce64e83e195bc)
+
+Adapted to v0.63.2: repositories keep the request context inside; REST updates of unknown ids return 404; the id of the user is also bound in withAnnotation, which this version still pasted into the SQL.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/library.go                               |  1 +
+ core/library_test.go                          | 12 +++++++
+ persistence/persistence_suite_test.go         |  9 +++++
+ persistence/playlist_repository.go            |  8 ++---
+ persistence/playlist_track_repository.go      |  2 +-
+ persistence/playlist_track_repository_test.go | 27 +++++++++++++++
+ persistence/radio_repository.go               | 10 +++++-
+ persistence/radio_repository_test.go          | 13 ++++----
+ persistence/smart_playlist_repository.go      |  4 ++-
+ persistence/smart_playlist_repository_test.go | 11 +++++++
+ persistence/sql_annotations.go                |  2 +-
+ persistence/sql_base_repository.go            |  9 +++++
+ persistence/sql_bookmarks.go                  |  6 ++--
+ persistence/sql_bookmarks_test.go             | 11 +++++++
+ persistence/transcoding_repository.go         | 11 +++----
+ persistence/transcoding_repository_test.go    | 20 +++++++++++
+ persistence/user_repository.go                | 10 +++++-
+ persistence/user_repository_test.go           | 33 +++++++++++++++++++
+ tests/mock_library_repo.go                    |  8 +++++
+ 19 files changed, 182 insertions(+), 25 deletions(-)
+
+diff --git a/core/library.go b/core/library.go
+index 365dcbd4..8405a296 100644
+--- a/core/library.go
++++ b/core/library.go
+@@ -161,6 +161,7 @@ type libraryRepositoryWrapper struct {
+ 
+ func (r *libraryRepositoryWrapper) Save(entity any) (string, error) {
+ 	lib := entity.(*model.Library)
++	lib.ID = 0
+ 	if err := r.validateLibrary(lib); err != nil {
+ 		return "", err
+ 	}
+diff --git a/core/library_test.go b/core/library_test.go
+index 175d9c37..347377e1 100644
+--- a/core/library_test.go
++++ b/core/library_test.go
+@@ -84,6 +84,18 @@ var _ = Describe("Library Service", func() {
+ 				Expect(libraryRepo.Data[1].Path).To(Equal(tempDir))
+ 			})
+ 
++			It("ignores the client's id instead of overwriting that library", func() {
++				otherDir := GinkgoT().TempDir()
++				libraryRepo.SetData(model.Libraries{{ID: 5, Name: "Existing", Path: otherDir}})
++
++				id, err := repo.Save(&model.Library{ID: 5, Name: "New Library", Path: tempDir})
++
++				Expect(err).NotTo(HaveOccurred())
++				Expect(id).NotTo(Equal("5"))
++				Expect(libraryRepo.Data[5].Name).To(Equal("Existing"))
++				Expect(libraryRepo.Data[5].Path).To(Equal(otherDir))
++			})
++
+ 			It("fails when library name is empty", func() {
+ 				library := &model.Library{Path: tempDir}
+ 
+diff --git a/persistence/persistence_suite_test.go b/persistence/persistence_suite_test.go
+index 8c1f56d7..7cefdf56 100644
+--- a/persistence/persistence_suite_test.go
++++ b/persistence/persistence_suite_test.go
+@@ -183,6 +183,15 @@ func restrictedFixture(name string) (context.Context, model.Library, model.User)
+ 	return adminCtx, lib, user
+ }
+ 
++// quoteUserCtx stores an admin user whose id contains a quote and returns ctx logged in as them.
++func quoteUserCtx(ctx context.Context) context.Context {
++	user := model.User{ID: "o'neil", UserName: "o'neil", IsAdmin: true}
++	ur := NewUserRepository(ctx, GetDBXBuilder())
++	Expect(ur.Put(&user)).To(Succeed())
++	DeferCleanup(func() { _ = ur.(*userRepository).delete(squirrel.Eq{"id": user.ID}) })
++	return request.WithUser(ctx, user)
++}
++
+ var _ = BeforeSuite(func() {
+ 	conn := GetDBXBuilder()
+ 	ctx := log.NewContext(context.TODO())
+diff --git a/persistence/playlist_repository.go b/persistence/playlist_repository.go
+index 4fcaef75..0ceef295 100644
+--- a/persistence/playlist_repository.go
++++ b/persistence/playlist_repository.go
+@@ -324,10 +324,10 @@ func (r *playlistRepository) loadTracks(sel SelectBuilder, id string) (model.Pla
+ 			"library.path as library_path",
+ 			"library.name as library_name",
+ 		).
+-		LeftJoin("annotation on (" +
+-			"annotation.item_id = media_file_id" +
+-			" AND annotation.item_type = 'media_file'" +
+-			" AND annotation.user_id = '" + userID + "')").
++		LeftJoin("annotation on ("+
++			"annotation.item_id = media_file_id"+
++			" AND annotation.item_type = 'media_file'"+
++			" AND annotation.user_id = ?)", userID).
+ 		Join("media_file f on f.id = media_file_id").
+ 		Join("library on f.library_id = library.id").
+ 		Where(Eq{"playlist_id": id})
+diff --git a/persistence/playlist_track_repository.go b/persistence/playlist_track_repository.go
+index a95df0fa..096ca31c 100644
+--- a/persistence/playlist_track_repository.go
++++ b/persistence/playlist_track_repository.go
+@@ -91,7 +91,7 @@ func (r *playlistTrackRepository) Read(id string) (any, error) {
+ 		LeftJoin("annotation on ("+
+ 			"annotation.item_id = media_file_id"+
+ 			" AND annotation.item_type = 'media_file'"+
+-			" AND annotation.user_id = '"+userID+"')").
++			" AND annotation.user_id = ?)", userID).
+ 		Columns(
+ 			"coalesce(starred, 0) as starred",
+ 			"coalesce(play_count, 0) as play_count",
+diff --git a/persistence/playlist_track_repository_test.go b/persistence/playlist_track_repository_test.go
+index b50683ec..27de28dd 100644
+--- a/persistence/playlist_track_repository_test.go
++++ b/persistence/playlist_track_repository_test.go
+@@ -19,6 +19,33 @@ var _ = Describe("PlaylistTrackRepository", func() {
+ 		return slice.Map(tracks, func(t model.PlaylistTrack) string { return t.MediaFileID })
+ 	}
+ 
++	Describe("user id with a quote", func() {
++		var quoteRepo model.PlaylistTrackRepository
++
++		BeforeEach(func() {
++			quoteCtx := quoteUserCtx(log.NewContext(GinkgoT().Context()))
++			mfRepo := NewMediaFileRepository(quoteCtx, GetDBXBuilder())
++			Expect(mfRepo.SetRating(4, songRadioactivity.ID)).To(Succeed())
++			DeferCleanup(func() { _ = mfRepo.SetRating(0, songRadioactivity.ID) })
++			quoteRepo = NewPlaylistRepository(quoteCtx, GetDBXBuilder()).Tracks(plsBest.ID, true)
++		})
++
++		It("reads the user's own rating in GetAll", func() {
++			tracks, err := quoteRepo.GetAll(model.QueryOptions{Sort: "id"})
++			Expect(err).ToNot(HaveOccurred())
++			Expect(tracks).To(HaveLen(2))
++			Expect(tracks[1].MediaFileID).To(Equal(songRadioactivity.ID))
++			Expect(tracks[1].Rating).To(Equal(4))
++		})
++
++		It("reads the user's own rating in Read", func() {
++			track, err := quoteRepo.Read("2")
++			Expect(err).ToNot(HaveOccurred())
++			Expect(track.(*model.PlaylistTrack).MediaFileID).To(Equal(songRadioactivity.ID))
++			Expect(track.(*model.PlaylistTrack).Rating).To(Equal(4))
++		})
++	})
++
+ 	Describe("library access", func() {
+ 		var otherLib model.Library
+ 		var restrictedUser model.User
+diff --git a/persistence/radio_repository.go b/persistence/radio_repository.go
+index f150801b..8479c168 100644
+--- a/persistence/radio_repository.go
++++ b/persistence/radio_repository.go
+@@ -2,6 +2,7 @@ package persistence
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"slices"
+ 	"time"
+ 
+@@ -109,7 +110,7 @@ func (r *radioRepository) Save(entity any) (string, error) {
+ 	return t.ID, err
+ }
+ 
+-// Update clears the uploaded image too, because put inserts the full row for an unknown id.
++// Update clears the uploaded image too, in case the row is deleted after requireRow and put inserts the full row.
+ func (r *radioRepository) Update(id string, entity any, cols ...string) error {
+ 	t := entity.(*model.Radio)
+ 	t.ID = id
+@@ -117,6 +118,13 @@ func (r *radioRepository) Update(id string, entity any, cols ...string) error {
+ 	if !r.isPermitted() {
+ 		return rest.ErrPermissionDenied
+ 	}
++	err := r.requireRow(id)
++	if errors.Is(err, model.ErrNotFound) {
++		return rest.ErrNotFound
++	}
++	if err != nil {
++		return err
++	}
+ 	if len(cols) == 0 {
+ 		cols = radioRESTColumns
+ 	}
+diff --git a/persistence/radio_repository_test.go b/persistence/radio_repository_test.go
+index c3a18856..2e220cfc 100644
+--- a/persistence/radio_repository_test.go
++++ b/persistence/radio_repository_test.go
+@@ -162,15 +162,14 @@ var _ = Describe("RadioRepository", func() {
+ 					Expect(item.StreamUrl).To(Equal("https://example.com/new"))
+ 					Expect(item.UploadedImage).To(Equal("cover.png"))
+ 				})
++			})
+ 
+-				It("does not store it when the update creates a new radio", func() {
+-					Expect(repo.(*radioRepository).Update("new-radio-id", new(planted), "name", "streamUrl", "uploadedImage")).To(Succeed())
++			It("does not create a radio for an unknown id", func() {
++				err := repo.(*radioRepository).Update("new-radio-id", &model.Radio{Name: "Created", StreamUrl: "https://example.com/new"}, "name", "streamUrl")
++				Expect(err).To(MatchError(rest.ErrNotFound))
+ 
+-					item, err := repo.Get("new-radio-id")
+-					Expect(err).ToNot(HaveOccurred())
+-					Expect(item.Name).To(Equal("Renamed"))
+-					Expect(item.UploadedImage).To(BeEmpty())
+-				})
++				_, err = repo.Get("new-radio-id")
++				Expect(err).To(MatchError(model.ErrNotFound))
+ 			})
+ 		})
+ 
+diff --git a/persistence/smart_playlist_repository.go b/persistence/smart_playlist_repository.go
+index 54f31615..4ecde9ae 100644
+--- a/persistence/smart_playlist_repository.go
++++ b/persistence/smart_playlist_repository.go
+@@ -148,7 +148,9 @@ func (r *playlistRepository) resolvePercentageLimit(pls *model.Playlist, rulesSQ
+ // including necessary joins for annotations and library filtering.
+ func (r *playlistRepository) buildSmartPlaylistQuery(pls *model.Playlist, rulesSQL smartPlaylistCriteria, userID string) SelectBuilder {
+ 	orderBy := rulesSQL.OrderBy()
+-	sq := Select("row_number() over (order by "+orderBy+") as id", "'"+pls.ID+"' as playlist_id", "media_file.id as media_file_id").
++	sq := Select("row_number() over (order by "+orderBy+") as id").
++		Column("? as playlist_id", pls.ID).
++		Column("media_file.id as media_file_id").
+ 		From("media_file")
+ 	sq = r.addMediaFileAnnotationJoin(sq, userID)
+ 
+diff --git a/persistence/smart_playlist_repository_test.go b/persistence/smart_playlist_repository_test.go
+index 7bc70538..2d4e995c 100644
+--- a/persistence/smart_playlist_repository_test.go
++++ b/persistence/smart_playlist_repository_test.go
+@@ -42,6 +42,17 @@ var _ = Describe("PlaylistRepository - Smart Playlists", func() {
+ 				Expect(err).ToNot(HaveOccurred())
+ 				Expect(savedPls.Rules).To(Equal(rules))
+ 			})
++
++			It("refreshes a playlist whose id contains a quote", func() {
++				newPls := model.Playlist{ID: "o'pls", Name: "Quoted id", OwnerID: "userid",
++					Rules: &criteria.Criteria{Expression: criteria.All{criteria.Contains{"title": "a"}}}}
++				Expect(repo.Put(&newPls)).To(Succeed())
++				DeferCleanup(func() { _ = repo.Delete(newPls.ID) })
++
++				pls, err := repo.GetWithTracks(newPls.ID, true, false)
++				Expect(err).ToNot(HaveOccurred())
++				Expect(pls.Tracks).ToNot(BeEmpty())
++			})
+ 		})
+ 
+ 		Context("invalid rules", func() {
+diff --git a/persistence/sql_annotations.go b/persistence/sql_annotations.go
+index 78b7938a..5b2489df 100644
+--- a/persistence/sql_annotations.go
++++ b/persistence/sql_annotations.go
+@@ -67,7 +67,7 @@ func (r sqlRepository) withAnnotation(query SelectBuilder, idField string) Selec
+ 	query = query.
+ 		LeftJoin("annotation on ("+
+ 			"annotation.item_id = "+idField+
+-			" AND annotation.user_id = '"+userID+"')").
++			" AND annotation.user_id = ?)", userID).
+ 		Columns(
+ 			"coalesce(starred, 0) as starred",
+ 			"coalesce(rating, 0) as rating",
+diff --git a/persistence/sql_base_repository.go b/persistence/sql_base_repository.go
+index ce5221d1..5e0476df 100644
+--- a/persistence/sql_base_repository.go
++++ b/persistence/sql_base_repository.go
+@@ -433,6 +433,15 @@ func (r sqlRepository) exists(cond Sqlizer) (bool, error) {
+ 	return res.Exist > 0, err
+ }
+ 
++// requireRow returns model.ErrNotFound for an unknown id, so a REST update cannot insert a row with a client-picked id.
++func (r sqlRepository) requireRow(id string) error {
++	ok, err := r.exists(Eq{"id": id})
++	if err == nil && !ok {
++		err = model.ErrNotFound
++	}
++	return err
++}
++
+ // updateOwned performs an atomic, ownership-restricted update of the row identified by id, for
+ // repositories whose table has a user_id column. Non-admins can only update rows they own: the
+ // ownership predicate is part of the UPDATE's WHERE clause, so a row owned by another user simply
+diff --git a/persistence/sql_bookmarks.go b/persistence/sql_bookmarks.go
+index a9c6a1b2..814dc062 100644
+--- a/persistence/sql_bookmarks.go
++++ b/persistence/sql_bookmarks.go
+@@ -20,9 +20,9 @@ func (r sqlRepository) withBookmark(query SelectBuilder, idField string) SelectB
+ 		return query
+ 	}
+ 	return query.
+-		LeftJoin("bookmark on (" +
+-			"bookmark.item_id = " + idField +
+-			" AND bookmark.user_id = '" + userID + "')").
++		LeftJoin("bookmark on ("+
++			"bookmark.item_id = "+idField+
++			" AND bookmark.user_id = ?)", userID).
+ 		Columns("coalesce(position, 0) as bookmark_position")
+ }
+ 
+diff --git a/persistence/sql_bookmarks_test.go b/persistence/sql_bookmarks_test.go
+index ae01a0e3..0a9b849e 100644
+--- a/persistence/sql_bookmarks_test.go
++++ b/persistence/sql_bookmarks_test.go
+@@ -72,6 +72,17 @@ var _ = Describe("sqlBookmarks", func() {
+ 		})
+ 	})
+ 
++	It("reads the bookmark of a user whose id contains a quote", func() {
++		quoteCtx := quoteUserCtx(log.NewContext(GinkgoT().Context()))
++		quoteRepo := NewMediaFileRepository(quoteCtx, GetDBXBuilder())
++		Expect(quoteRepo.AddBookmark(songAntenna.ID, "", 42)).To(Succeed())
++		DeferCleanup(func() { _ = quoteRepo.DeleteBookmark(songAntenna.ID) })
++
++		song, err := quoteRepo.Get(songAntenna.ID)
++		Expect(err).ToNot(HaveOccurred())
++		Expect(song.BookmarkPosition).To(Equal(int64(42)))
++	})
++
+ 	Describe("library access", func() {
+ 		var otherLib model.Library
+ 		var restrictedUser model.User
+diff --git a/persistence/transcoding_repository.go b/persistence/transcoding_repository.go
+index 96fd3efd..6c74be73 100644
+--- a/persistence/transcoding_repository.go
++++ b/persistence/transcoding_repository.go
+@@ -91,11 +91,7 @@ func (r *transcodingRepository) Save(entity any) (string, error) {
+ 		return "", rest.ErrPermissionDenied
+ 	}
+ 	t := entity.(*model.Transcoding)
+-	id, err := r.put(t.ID, t)
+-	if errors.Is(err, model.ErrNotFound) {
+-		return "", rest.ErrNotFound
+-	}
+-	return id, err
++	return r.put("", t)
+ }
+ 
+ func (r *transcodingRepository) Update(id string, entity any, cols ...string) error {
+@@ -104,7 +100,10 @@ func (r *transcodingRepository) Update(id string, entity any, cols ...string) er
+ 	}
+ 	t := entity.(*model.Transcoding)
+ 	t.ID = id
+-	_, err := r.put(id, t)
++	err := r.requireRow(id)
++	if err == nil {
++		_, err = r.put(id, t)
++	}
+ 	if errors.Is(err, model.ErrNotFound) {
+ 		return rest.ErrNotFound
+ 	}
+diff --git a/persistence/transcoding_repository_test.go b/persistence/transcoding_repository_test.go
+index 73250163..d9006e89 100644
+--- a/persistence/transcoding_repository_test.go
++++ b/persistence/transcoding_repository_test.go
+@@ -56,6 +56,26 @@ var _ = Describe("TranscodingRepository", func() {
+ 			Expect(res.Name).To(Equal("updated"))
+ 		})
+ 
++		It("creates a transcoding without the client's id", func() {
++			id, err := adminRepo.(*transcodingRepository).Save(&model.Transcoding{ID: "client-picked", Name: "saved", TargetFormat: "test_format", DefaultBitRate: 128, Command: "ffmpeg"})
++			Expect(err).ToNot(HaveOccurred())
++			Expect(id).ToNot(Equal("client-picked"))
++
++			_, err = adminRepo.Get("client-picked")
++			Expect(err).To(MatchError(model.ErrNotFound))
++			saved, err := adminRepo.Get(id)
++			Expect(err).ToNot(HaveOccurred())
++			Expect(saved.Name).To(Equal("saved"))
++		})
++
++		It("does not create a transcoding when updating an unknown id", func() {
++			err := adminRepo.(*transcodingRepository).Update("unknown-id", &model.Transcoding{Name: "upd", TargetFormat: "test_format", DefaultBitRate: 128, Command: "ffmpeg"})
++			Expect(err).To(MatchError(rest.ErrNotFound))
++
++			_, err = adminRepo.Get("unknown-id")
++			Expect(err).To(MatchError(model.ErrNotFound))
++		})
++
+ 		It("deletes a transcoding", func() {
+ 			err := adminRepo.Put(&model.Transcoding{ID: "to-delete", Name: "temp", TargetFormat: "test_format", DefaultBitRate: 256, Command: "ffmpeg"})
+ 			Expect(err).ToNot(HaveOccurred())
+diff --git a/persistence/user_repository.go b/persistence/user_repository.go
+index 9decff4e..d034f30c 100644
+--- a/persistence/user_repository.go
++++ b/persistence/user_repository.go
+@@ -249,6 +249,7 @@ func (r *userRepository) Save(entity any) (string, error) {
+ 		return "", rest.ErrPermissionDenied
+ 	}
+ 	u := entity.(*model.User)
++	u.ID = ""
+ 	if err := validateUsernameUnique(r, u); err != nil {
+ 		return "", err
+ 	}
+@@ -273,6 +274,13 @@ func (r *userRepository) Update(id string, entity any, _ ...string) error {
+ 		u.IsAdmin = false
+ 		u.UserName = usr.UserName
+ 	}
++	err := r.requireRow(id)
++	if errors.Is(err, model.ErrNotFound) {
++		return rest.ErrNotFound
++	}
++	if err != nil {
++		return err
++	}
+ 
+ 	// Decrypt the user's existing password before validating. This is required otherwise the existing password entered by the user will never match.
+ 	if err := r.decryptPassword(usr); err != nil {
+@@ -284,7 +292,7 @@ func (r *userRepository) Update(id string, entity any, _ ...string) error {
+ 	if err := validateUsernameUnique(r, u); err != nil {
+ 		return err
+ 	}
+-	err := r.Put(u)
++	err = r.Put(u)
+ 	if errors.Is(err, model.ErrNotFound) {
+ 		return rest.ErrNotFound
+ 	}
+diff --git a/persistence/user_repository_test.go b/persistence/user_repository_test.go
+index 6f8ab916..369f4cd7 100644
+--- a/persistence/user_repository_test.go
++++ b/persistence/user_repository_test.go
+@@ -208,6 +208,39 @@ var _ = Describe("UserRepository", func() {
+ 		})
+ 	})
+ 
++	Describe("Save", func() {
++		It("ignores an id sent by the client", func() {
++			adminRepo := NewUserRepository(request.WithUser(GinkgoT().Context(), adminUser), GetDBXBuilder()).(*userRepository)
++			id, err := adminRepo.Save(&model.User{ID: "client-picked", UserName: "save-client-id", NewPassword: "pass"})
++			Expect(err).ToNot(HaveOccurred())
++			DeferCleanup(func() { _ = adminRepo.Delete(id) })
++
++			Expect(id).ToNot(Equal("client-picked"))
++			_, err = adminRepo.Get("client-picked")
++			Expect(err).To(MatchError(model.ErrNotFound))
++			saved, err := adminRepo.Get(id)
++			Expect(err).ToNot(HaveOccurred())
++			Expect(saved.UserName).To(Equal("save-client-id"))
++		})
++	})
++
++	Describe("Update", func() {
++		It("does not create a user for an unknown id", func() {
++			admin := model.User{UserName: "update-admin", NewPassword: "adminpass", IsAdmin: true}
++			Expect(repo.Put(&admin)).To(Succeed())
++			DeferCleanup(func() { _ = repo.(*userRepository).delete(squirrel.Eq{"id": admin.ID}) })
++			stored, err := repo.Get(admin.ID)
++			Expect(err).ToNot(HaveOccurred())
++			adminRepo := NewUserRepository(request.WithUser(GinkgoT().Context(), *stored), GetDBXBuilder()).(*userRepository)
++			DeferCleanup(func() { _ = adminRepo.Delete("x'unknown") })
++
++			err = adminRepo.Update("x'unknown", &model.User{UserName: "update-unknown-id", NewPassword: "pass"})
++			Expect(err).To(MatchError(rest.ErrNotFound))
++			_, err = adminRepo.FindByUsername("update-unknown-id")
++			Expect(err).To(MatchError(model.ErrNotFound))
++		})
++	})
++
+ 	Describe("ReadAll name filter", func() {
+ 		var adminRepo model.ResourceRepository
+ 
+diff --git a/tests/mock_library_repo.go b/tests/mock_library_repo.go
+index 3f0e576e..a3eb1ca0 100644
+--- a/tests/mock_library_repo.go
++++ b/tests/mock_library_repo.go
+@@ -100,6 +100,14 @@ func (m *MockLibraryRepo) Put(library *model.Library) error {
+ 	if m.Data == nil {
+ 		m.Data = make(map[int]model.Library)
+ 	}
++	if library.ID == 0 {
++		// The real database assigns the id of a new library
++		for library.ID = 1; ; library.ID++ {
++			if _, taken := m.Data[library.ID]; !taken {
++				break
++			}
++		}
++	}
+ 	m.Data[library.ID] = *library
+ 	return nil
+ }

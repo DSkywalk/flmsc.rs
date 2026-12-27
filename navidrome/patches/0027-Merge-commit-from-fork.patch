@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Sun, 29 Nov 2026 12:45:59 -0500
+Subject: [PATCH 27/51] Merge commit from fork
+
+Library files picked as covers are untrusted. When one is not a decodable image
+(HTML in cover.jpg, an SVG with a script, HTML bytes in embedded art) the bytes
+were served with no Content-Type, so Go sniffed text/html or text/xml and the
+browser ran the script in the Navidrome origin.
+
+WriteImage now sniffs the first 512 bytes and keeps the type only when it is
+image/*, otherwise it sends application/octet-stream. AVIF, HEIC/HEIF and
+JPEG XL, which DetectContentType does not know, are recognized by their
+signatures. It also sends a CSP of "sandbox; default-src 'none'"
+on every artwork response. This covers getCoverArt, public share images and
+Jellyfin images.
+
+(cherry picked from commit 3238825c8b17e00de45d73bbdd82bb88f65b42c8)
+
+Adapted to v0.63.2: this version writes the covers directly, so the check is in a small package used by getCoverArt and by the images of shares.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ server/imghttp/image.go            | 53 ++++++++++++++++++++++++++
+ server/imghttp/image_test.go       | 60 ++++++++++++++++++++++++++++++
+ server/public/handle_images.go     |  4 +-
+ server/subsonic/media_retrieval.go |  3 +-
+ 4 files changed, 117 insertions(+), 3 deletions(-)
+ create mode 100644 server/imghttp/image.go
+ create mode 100644 server/imghttp/image_test.go
+
+diff --git a/server/imghttp/image.go b/server/imghttp/image.go
+new file mode 100644
+index 00000000..1fe46aea
+--- /dev/null
++++ b/server/imghttp/image.go
+@@ -0,0 +1,53 @@
++// Package imghttp writes artwork to HTTP responses.
++package imghttp
++
++import (
++	"bytes"
++	"io"
++	"net/http"
++	"strings"
++)
++
++const sniffLen = 512
++
++// WriteImage writes an artwork image to the response, typed by its sniffed bytes, and returns how many
++// bytes it sent. An error before the first byte leaves the response untouched.
++func WriteImage(w http.ResponseWriter, img io.Reader) (int64, error) {
++	head, err := io.ReadAll(io.LimitReader(img, sniffLen))
++	if err != nil {
++		return 0, err
++	}
++	h := w.Header()
++	h.Set("Content-Type", imageContentType(head))
++	h.Set("Content-Security-Policy", "sandbox; default-src 'none'")
++	return io.Copy(w, io.MultiReader(bytes.NewReader(head), img))
++}
++
++// isoImageBrands maps the ftyp major brands of the cover formats DetectContentType does not know.
++var isoImageBrands = map[string]string{
++	"avif": "image/avif", "avis": "image/avif",
++	"heic": "image/heic", "heix": "image/heic",
++	"mif1": "image/heif", "msf1": "image/heif",
++}
++
++var (
++	jxlCodestream = []byte{0xFF, 0x0A}
++	jxlContainer  = []byte("\x00\x00\x00\x0cJXL \r\n\x87\n")
++)
++
++// imageContentType never returns a type a browser renders as a document: library files are
++// untrusted, and an HTML or SVG "cover" would otherwise run script in the app's origin.
++func imageContentType(head []byte) string {
++	if ct := http.DetectContentType(head); strings.HasPrefix(ct, "image/") {
++		return ct
++	}
++	if len(head) >= 12 && string(head[4:8]) == "ftyp" {
++		if ct, ok := isoImageBrands[string(head[8:12])]; ok {
++			return ct
++		}
++	}
++	if bytes.HasPrefix(head, jxlCodestream) || bytes.HasPrefix(head, jxlContainer) {
++		return "image/jxl"
++	}
++	return "application/octet-stream"
++}
+diff --git a/server/imghttp/image_test.go b/server/imghttp/image_test.go
+new file mode 100644
+index 00000000..12a5032b
+--- /dev/null
++++ b/server/imghttp/image_test.go
+@@ -0,0 +1,60 @@
++package imghttp
++
++import (
++	"bytes"
++	"errors"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"testing/iotest"
++
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++func TestImageHTTP(t *testing.T) {
++	RegisterFailHandler(Fail)
++	RunSpecs(t, "Image HTTP Suite")
++}
++
++var (
++	pngBytes  = append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte{0}, 1024)...)
++	jpegBytes = append([]byte{0xFF, 0xD8, 0xFF, 0xE0}, bytes.Repeat([]byte{0}, 1024)...)
++	htmlBytes = []byte("<html><script>alert(localStorage.getItem('token'))</script>" + strings.Repeat(" ", 1024) + "</html>")
++	svgBytes  = []byte(`<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
++	avifBytes = []byte("\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1miaf")
++	heicBytes = []byte("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic")
++	jxlBytes  = []byte("\x00\x00\x00\x0cJXL \r\n\x87\n\x00\x00\x00\x14ftypjxl ")
++)
++
++var _ = Describe("WriteImage", func() {
++	DescribeTable("labels the body by its sniffed bytes, never as a renderable document",
++		func(data []byte, contentType string) {
++			w := httptest.NewRecorder()
++			n, err := WriteImage(w, bytes.NewReader(data))
++
++			Expect(err).ToNot(HaveOccurred())
++			Expect(n).To(Equal(int64(len(data))))
++			Expect(w.Header().Get("Content-Type")).To(Equal(contentType))
++			Expect(w.Header().Get("Content-Security-Policy")).To(Equal("sandbox; default-src 'none'"))
++			Expect(w.Body.Bytes()).To(Equal(data))
++		},
++		Entry("PNG", pngBytes, "image/png"),
++		Entry("JPEG", jpegBytes, "image/jpeg"),
++		Entry("AVIF", avifBytes, "image/avif"),
++		Entry("HEIC", heicBytes, "image/heic"),
++		Entry("JPEG XL", jxlBytes, "image/jxl"),
++		Entry("JPEG XL codestream", []byte{0xFF, 0x0A, 0xFA, 0x7F}, "image/jxl"),
++		Entry("HTML in a cover file", htmlBytes, "application/octet-stream"),
++		Entry("SVG with a script", svgBytes, "application/octet-stream"),
++	)
++
++	It("sends nothing when the image cannot be read", func() {
++		w := httptest.NewRecorder()
++		_, err := WriteImage(w, iotest.ErrReader(errors.New("read error")))
++
++		Expect(err).To(HaveOccurred())
++		Expect(w.Body.Len()).To(BeZero())
++		Expect(w.Header().Get("Content-Type")).To(BeEmpty())
++	})
++})
+diff --git a/server/public/handle_images.go b/server/public/handle_images.go
+index 50f9238e..4ef0732d 100644
+--- a/server/public/handle_images.go
++++ b/server/public/handle_images.go
+@@ -3,7 +3,6 @@ package public
+ import (
+ 	"context"
+ 	"errors"
+-	"io"
+ 	"net/http"
+ 	"time"
+ 
+@@ -11,6 +10,7 @@ import (
+ 	"github.com/navidrome/navidrome/core/auth"
+ 	"github.com/navidrome/navidrome/log"
+ 	"github.com/navidrome/navidrome/model"
++	"github.com/navidrome/navidrome/server/imghttp"
+ 	"github.com/navidrome/navidrome/utils/req"
+ )
+ 
+@@ -61,7 +61,7 @@ func (pub *Router) handleImages(w http.ResponseWriter, r *http.Request) {
+ 	defer imgReader.Close()
+ 	w.Header().Set("Cache-Control", "public, max-age=315360000")
+ 	w.Header().Set("Last-Modified", lastUpdate.Format(http.TimeFormat))
+-	cnt, err := io.Copy(w, imgReader)
++	cnt, err := imghttp.WriteImage(w, imgReader)
+ 	if err != nil {
+ 		log.Warn(ctx, "Error sending image", "count", cnt, err)
+ 	}
+diff --git a/server/subsonic/media_retrieval.go b/server/subsonic/media_retrieval.go
+index 71228050..6fc906de 100644
+--- a/server/subsonic/media_retrieval.go
++++ b/server/subsonic/media_retrieval.go
+@@ -14,6 +14,7 @@ import (
+ 	"github.com/navidrome/navidrome/model"
+ 	"github.com/navidrome/navidrome/model/request"
+ 	"github.com/navidrome/navidrome/resources"
++	"github.com/navidrome/navidrome/server/imghttp"
+ 	"github.com/navidrome/navidrome/server/subsonic/responses"
+ 	"github.com/navidrome/navidrome/utils/gravatar"
+ 	"github.com/navidrome/navidrome/utils/req"
+@@ -86,7 +87,7 @@ func (api *Router) GetCoverArt(w http.ResponseWriter, r *http.Request) (*respons
+ 	w.Header().Set("cache-control", "public, max-age=315360000")
+ 	w.Header().Set("last-modified", lastUpdate.Format(http.TimeFormat))
+ 
+-	cnt, err := io.Copy(w, imgReader)
++	cnt, err := imghttp.WriteImage(w, imgReader)
+ 	if err != nil {
+ 		log.Warn(ctx, "Error sending image", "count", cnt, err)
+ 	}

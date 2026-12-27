@@ -1,0 +1,651 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Tue, 22 Dec 2026 11:27:23 -0500
+Subject: [PATCH 37/51] fix(lyrics, playlists): keep symlinked lyrics and
+ playlist images inside the library (#6812)
+
+(cherry picked from commit 8a26b317670d59b858e25ed24b1c442dd32d65d5)
+
+Adapted to v0.63.2: without the new artwork pipeline, the check is in the playlist reader; CheckInLibrary is in model/library_files.go and the scanner has no lyrics list to filter.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/artwork/artwork_internal_test.go | 49 +++++++++++++++
+ core/artwork/reader_playlist.go       | 58 +++++++++++++++++-
+ core/lyrics/sources.go                | 19 ++++++
+ core/lyrics/sources_test.go           | 78 ++++++++++++++++++++++++
+ core/playlists/import_test.go         | 49 +++++++++++++++
+ core/playlists/parse_m3u.go           | 13 ++++
+ model/library_files.go                | 78 ++++++++++++++++++++++++
+ model/library_files_fifo_test.go      | 33 ++++++++++
+ model/library_files_test.go           | 86 +++++++++++++++++++++++++++
+ 9 files changed, 461 insertions(+), 2 deletions(-)
+ create mode 100644 model/library_files.go
+ create mode 100644 model/library_files_fifo_test.go
+ create mode 100644 model/library_files_test.go
+
+diff --git a/core/artwork/artwork_internal_test.go b/core/artwork/artwork_internal_test.go
+index c9537195..b0397c2a 100644
+--- a/core/artwork/artwork_internal_test.go
++++ b/core/artwork/artwork_internal_test.go
+@@ -353,6 +353,50 @@ var _ = Describe("Artwork", func() {
+ 			})
+ 		})
+ 
++		DescribeTable("checks where a symlinked playlist image points",
++			func(sidecar bool, target func(libDir, outsideDir string) string, served bool) {
++				tests.SkipOnWindows("symlink semantics")
++				libDir, outsideDir := GinkgoT().TempDir(), GinkgoT().TempDir()
++				ds.Library(ctx).(*tests.MockLibraryRepo).SetData(model.Libraries{{ID: 2, Path: libDir}})
++				lists := filepath.Join(libDir, "lists")
++				Expect(os.MkdirAll(lists, 0700)).To(Succeed())
++				Expect(os.WriteFile(filepath.Join(libDir, "real.png"), []byte("image"), 0600)).To(Succeed())
++				Expect(os.WriteFile(filepath.Join(libDir, "config.ini"), []byte("password=secret"), 0600)).To(Succeed())
++				Expect(os.WriteFile(filepath.Join(outsideDir, "secret.jpg"), []byte("secret"), 0600)).To(Succeed())
++				Expect(os.WriteFile(filepath.Join(outsideDir, "passwd"), []byte("secret"), 0600)).To(Succeed())
++				link := filepath.Join(lists, "list.jpg")
++				Expect(os.Symlink(target(libDir, outsideDir), link)).To(Succeed())
++
++				reader := &playlistArtworkReader{a: aw, pl: model.Playlist{ExternalImageURL: link}}
++				source := reader.fromPlaylistExternalImage(ctx)
++				if sidecar {
++					reader.pl = model.Playlist{Path: filepath.Join(lists, "list.m3u")}
++					source = reader.fromPlaylistSidecar(ctx)
++				}
++				r, _, err := source()
++				if !served {
++					Expect(r).To(BeNil())
++					Expect(err).To(MatchError(model.ErrOutsideLibrary))
++					return
++				}
++				Expect(err).ToNot(HaveOccurred())
++				defer r.Close()
++				Expect(io.ReadAll(r)).To(Equal([]byte("image")))
++			},
++			Entry("serves an ExternalImageURL image inside the library",
++				false, func(lib, _ string) string { return filepath.Join(lib, "real.png") }, true),
++			Entry("never serves an ExternalImageURL image outside the library",
++				false, func(_, out string) string { return filepath.Join(out, "secret.jpg") }, false),
++			Entry("never serves an ExternalImageURL non-image file outside the library",
++				false, func(_, out string) string { return filepath.Join(out, "passwd") }, false),
++			Entry("never serves an ExternalImageURL non-image file inside the library",
++				false, func(lib, _ string) string { return filepath.Join(lib, "config.ini") }, false),
++			Entry("serves a sidecar image inside the library",
++				true, func(lib, _ string) string { return filepath.Join(lib, "real.png") }, true),
++			Entry("never serves a sidecar image outside the library",
++				true, func(_, out string) string { return filepath.Join(out, "secret.jpg") }, false),
++		)
++
+ 		Describe("fromPlaylistExternalImage", func() {
+ 			It("opens local path from ExternalImageURL", func() {
+ 				tmpDir := GinkgoT().TempDir()
+@@ -360,6 +404,7 @@ var _ = Describe("Artwork", func() {
+ 				Expect(os.WriteFile(imgPath, []byte("external image data"), 0600)).To(Succeed())
+ 
+ 				reader := &playlistArtworkReader{
++					a:  aw,
+ 					pl: model.Playlist{ExternalImageURL: imgPath},
+ 				}
+ 				r, path, err := reader.fromPlaylistExternalImage(ctx)()
+@@ -373,6 +418,7 @@ var _ = Describe("Artwork", func() {
+ 
+ 			It("returns nil when ExternalImageURL is empty", func() {
+ 				reader := &playlistArtworkReader{
++					a:  aw,
+ 					pl: model.Playlist{ExternalImageURL: ""},
+ 				}
+ 				r, path, err := reader.fromPlaylistExternalImage(ctx)()
+@@ -383,6 +429,7 @@ var _ = Describe("Artwork", func() {
+ 
+ 			It("returns error when local file does not exist", func() {
+ 				reader := &playlistArtworkReader{
++					a:  aw,
+ 					pl: model.Playlist{ExternalImageURL: "/non/existent/path/cover.jpg"},
+ 				}
+ 				r, _, err := reader.fromPlaylistExternalImage(ctx)()
+@@ -394,6 +441,7 @@ var _ = Describe("Artwork", func() {
+ 				conf.Server.EnableM3UExternalAlbumArt = false
+ 
+ 				reader := &playlistArtworkReader{
++					a:  aw,
+ 					pl: model.Playlist{ExternalImageURL: "https://example.com/cover.jpg"},
+ 				}
+ 				r, path, err := reader.fromPlaylistExternalImage(ctx)()
+@@ -410,6 +458,7 @@ var _ = Describe("Artwork", func() {
+ 				Expect(os.WriteFile(imgPath, []byte("local image"), 0600)).To(Succeed())
+ 
+ 				reader := &playlistArtworkReader{
++					a:  aw,
+ 					pl: model.Playlist{ExternalImageURL: imgPath},
+ 				}
+ 				r, path, err := reader.fromPlaylistExternalImage(ctx)()
+diff --git a/core/artwork/reader_playlist.go b/core/artwork/reader_playlist.go
+index 96f865f6..0537a3c6 100644
+--- a/core/artwork/reader_playlist.go
++++ b/core/artwork/reader_playlist.go
+@@ -80,7 +80,7 @@ func (a *playlistArtworkReader) fromPlaylistUploadedImage() sourceFunc {
+ }
+ 
+ func (a *playlistArtworkReader) fromPlaylistSidecar(ctx context.Context) sourceFunc {
+-	return fromLocalFile(findPlaylistSidecarPath(ctx, a.pl.Path))
++	return a.fromLibraryFile(ctx, findPlaylistSidecarPath(ctx, a.pl.Path))
+ }
+ 
+ func (a *playlistArtworkReader) fromPlaylistExternalImage(ctx context.Context) sourceFunc {
+@@ -99,7 +99,7 @@ func (a *playlistArtworkReader) fromPlaylistExternalImage(ctx context.Context) s
+ 			}
+ 			return fromURL(ctx, parsed)
+ 		}
+-		return fromLocalFile(imgURL)()
++		return a.fromLibraryFile(ctx, imgURL)()
+ 	}
+ }
+ 
+@@ -118,6 +118,60 @@ func fromLocalFile(path string) sourceFunc {
+ 	}
+ }
+ 
++// fromLibraryFile is fromLocalFile for images that must stay inside their library or their own folder, such as the
++// ones a playlist file names or has next to it: a link that leads anywhere else is ignored.
++func (a *playlistArtworkReader) fromLibraryFile(ctx context.Context, path string) sourceFunc {
++	return func() (io.ReadCloser, string, error) {
++		if path == "" || !model.IsImageFile(path) {
++			return nil, "", nil
++		}
++		f, err := openPlaylistImage(ctx, a.a.ds, path)
++		if errors.Is(err, model.ErrOutsideLibrary) {
++			log.Warn(ctx, "Artwork: Ignoring playlist image that links outside the library", "path", path)
++		}
++		if err != nil {
++			return nil, "", err
++		}
++		return f, path, nil
++	}
++}
++
++// openPlaylistImage opens a playlist image from disk only if it stays inside its library or its own folder.
++func openPlaylistImage(ctx context.Context, ds model.DataStore, path string) (*os.File, error) {
++	libs, err := ds.Library(ctx).GetAll()
++	if err != nil {
++		return nil, err
++	}
++	// Paths can be relative, like the default ./music, so both sides are made absolute before matching.
++	absPath, err := filepath.Abs(path)
++	if err != nil {
++		return nil, err
++	}
++	var libPath string
++	for _, lib := range libs {
++		if lib.Path == "" {
++			continue
++		}
++		root, err := filepath.Abs(lib.Path)
++		if err != nil {
++			return nil, err
++		}
++		// The longest match wins, for libraries inside other libraries.
++		if rel, err := filepath.Rel(root, absPath); err == nil && filepath.IsLocal(rel) && len(root) > len(libPath) {
++			libPath = root
++		}
++	}
++	f, target, err := model.OpenInLibrary(libPath, absPath)
++	if err != nil {
++		return nil, err
++	}
++	if !model.IsImageFile(target) {
++		f.Close()
++		return nil, model.ErrOutsideLibrary
++	}
++	return f, nil
++}
++
+ // findPlaylistSidecarPath scans the directory of the playlist file for a sidecar
+ // image file with the same base name (case-insensitive). Returns empty string if
+ // no matching image is found or if plsPath is empty.
+diff --git a/core/lyrics/sources.go b/core/lyrics/sources.go
+index 372c3f51..def3d33d 100644
+--- a/core/lyrics/sources.go
++++ b/core/lyrics/sources.go
+@@ -7,6 +7,7 @@ import (
+ 	"io"
+ 	"io/fs"
+ 	"path"
++	"path/filepath"
+ 
+ 	"github.com/navidrome/navidrome/core/storage"
+ 	"github.com/navidrome/navidrome/log"
+@@ -51,6 +52,10 @@ func fromExternalFile(ctx context.Context, mf *model.MediaFile, suffix string) (
+ 		return nil, err
+ 	}
+ 	defer f.Close()
++	if !insideLibrary(fsys, sidecarRelPath, f) {
++		log.Warn(ctx, "Ignoring lyrics file that links outside the library")
++		return nil, nil
++	}
+ 
+ 	contents, err := io.ReadAll(io.LimitReader(ioutils.UTF8Reader(f), maxLyricsFileSize+1))
+ 	if err != nil {
+@@ -76,6 +81,20 @@ func fromExternalFile(ctx context.Context, mf *model.MediaFile, suffix string) (
+ 	return list, nil
+ }
+ 
++// insideLibrary reports whether the sidecar f, opened from relPath, stays inside the library.
++func insideLibrary(fsys fs.FS, relPath string, f fs.File) bool {
++	resolver, ok := fsys.(storage.SymlinkResolverFS)
++	if !ok {
++		return true
++	}
++	root, err := resolver.ResolveSymlink(".")
++	if err != nil {
++		return false
++	}
++	_, err = model.CheckInLibrary(root, filepath.Join(root, filepath.FromSlash(relPath)), f)
++	return err == nil
++}
++
+ // fromPlugin attempts to load lyrics from a plugin with the given name.
+ func (l *lyricsService) fromPlugin(ctx context.Context, mf *model.MediaFile, pluginName string) (model.LyricList, error) {
+ 	if l.pluginLoader == nil {
+diff --git a/core/lyrics/sources_test.go b/core/lyrics/sources_test.go
+index 89675723..8c90c447 100644
+--- a/core/lyrics/sources_test.go
++++ b/core/lyrics/sources_test.go
+@@ -7,7 +7,9 @@ import (
+ 	"path/filepath"
+ 	"strings"
+ 
++	"github.com/navidrome/navidrome/core/storage"
+ 	"github.com/navidrome/navidrome/model"
++	"github.com/navidrome/navidrome/tests"
+ 	. "github.com/onsi/ginkgo/v2"
+ 	. "github.com/onsi/gomega"
+ )
+@@ -184,4 +186,80 @@ var _ = Describe("sources", func() {
+ 			Expect(lyrics[0].Line[1].Value).To(Equal("UTF16 line two"))
+ 		})
+ 	})
++
++	Describe("fromExternalFile with a symlinked sidecar", func() {
++		var libDir, outsideDir string
++
++		BeforeEach(func() {
++			tests.SkipOnWindows("symlink semantics")
++			libDir = GinkgoT().TempDir()
++			outsideDir = GinkgoT().TempDir()
++			Expect(os.WriteFile(filepath.Join(outsideDir, "canary.txt"), []byte("outside the library"), 0600)).To(Succeed())
++		})
++
++		lyricsOf := func(trackPath string) model.LyricList {
++			mf := &model.MediaFile{LibraryPath: libDir, Path: trackPath}
++			lyrics, err := fromExternalFile(ctx, mf, ".txt")
++			Expect(err).ToNot(HaveOccurred())
++			return lyrics
++		}
++
++		It("does not read a sidecar that links outside the library", func() {
++			Expect(os.Symlink(filepath.Join(outsideDir, "canary.txt"), filepath.Join(libDir, "song.txt"))).To(Succeed())
++
++			Expect(lyricsOf("song.mp3")).To(BeEmpty())
++		})
++
++		It("does not read a sidecar that links outside the library through a relative path", func() {
++			rel, err := filepath.Rel(libDir, filepath.Join(outsideDir, "canary.txt"))
++			Expect(err).ToNot(HaveOccurred())
++			Expect(os.Symlink(rel, filepath.Join(libDir, "song.txt"))).To(Succeed())
++
++			Expect(lyricsOf("song.mp3")).To(BeEmpty())
++		})
++
++		DescribeTable("reads a sidecar that links to a file in the same library",
++			func(absolute bool) {
++				Expect(os.MkdirAll(filepath.Join(libDir, "lyrics"), 0700)).To(Succeed())
++				Expect(os.MkdirAll(filepath.Join(libDir, "album"), 0700)).To(Succeed())
++				target := filepath.Join(libDir, "lyrics", "song.txt")
++				Expect(os.WriteFile(target, []byte("inside the library"), 0600)).To(Succeed())
++				if !absolute {
++					target = filepath.Join("..", "lyrics", "song.txt")
++				}
++				Expect(os.Symlink(target, filepath.Join(libDir, "album", "song.txt"))).To(Succeed())
++
++				lyrics := lyricsOf("album/song.mp3")
++
++				Expect(lyrics).To(HaveLen(1))
++				Expect(lyrics[0].Line[0].Value).To(Equal("inside the library"))
++			},
++			Entry("relative link", false),
++			Entry("absolute link", true),
++		)
++
++		It("rejects an open file that is not the one the sidecar path resolves to now", func() {
++			Expect(os.WriteFile(filepath.Join(libDir, "song.txt"), []byte("inside the library"), 0600)).To(Succeed())
++			// The file opened while song.txt still linked outside, before the link was swapped back.
++			opened, err := os.Open(filepath.Join(outsideDir, "canary.txt"))
++			Expect(err).ToNot(HaveOccurred())
++			DeferCleanup(opened.Close)
++			store, err := storage.For(libDir)
++			Expect(err).ToNot(HaveOccurred())
++			fsys, err := store.FS()
++			Expect(err).ToNot(HaveOccurred())
++
++			Expect(insideLibrary(fsys, "song.txt", opened)).To(BeFalse())
++		})
++
++		It("reads a sidecar in a linked album folder outside the library", func() {
++			Expect(os.WriteFile(filepath.Join(outsideDir, "song.txt"), []byte("linked album"), 0600)).To(Succeed())
++			Expect(os.Symlink(outsideDir, filepath.Join(libDir, "album"))).To(Succeed())
++
++			lyrics := lyricsOf("album/song.mp3")
++
++			Expect(lyrics).To(HaveLen(1))
++			Expect(lyrics[0].Line[0].Value).To(Equal("linked album"))
++		})
++	})
+ })
+diff --git a/core/playlists/import_test.go b/core/playlists/import_test.go
+index bb3a1a72..bdafde08 100644
+--- a/core/playlists/import_test.go
++++ b/core/playlists/import_test.go
+@@ -237,6 +237,55 @@ var _ = Describe("Playlists - Import", func() {
+ 				Expect(pls.ExternalImageURL).To(BeEmpty())
+ 			})
+ 
++			DescribeTable("checks where a symlinked #EXTALBUMARTURL image points",
++				func(target func(libDir, outsideDir string) string, accepted bool) {
++					tests.SkipOnWindows("symlink semantics")
++					libDir, outsideDir := GinkgoT().TempDir(), GinkgoT().TempDir()
++					Expect(os.WriteFile(filepath.Join(libDir, "real.png"), []byte("image"), 0600)).To(Succeed())
++					Expect(os.WriteFile(filepath.Join(libDir, "config.ini"), []byte("password=secret"), 0600)).To(Succeed())
++					Expect(os.WriteFile(filepath.Join(outsideDir, "secret.jpg"), []byte("secret"), 0600)).To(Succeed())
++					Expect(os.WriteFile(filepath.Join(outsideDir, "passwd"), []byte("secret"), 0600)).To(Succeed())
++					Expect(os.Symlink(target(libDir, outsideDir), filepath.Join(libDir, "cover.jpg"))).To(Succeed())
++					mockLibRepo.SetData([]model.Library{{ID: 1, Path: libDir}})
++					ds.MockedMediaFile = &mockedMediaFileFromListRepo{data: []string{"test.mp3"}}
++					ps = playlists.NewPlaylists(ds, core.NewImageUploadService())
++					Expect(os.WriteFile(filepath.Join(libDir, "test.m3u"), []byte("#EXTALBUMARTURL:cover.jpg\ntest.mp3\n"), 0600)).To(Succeed())
++
++					pls, err := ps.ImportFromFolder(ctx, &model.Folder{ID: "1", LibraryID: 1, LibraryPath: libDir}, "test.m3u")
++					Expect(err).ToNot(HaveOccurred())
++					if accepted {
++						Expect(pls.ExternalImageURL).To(Equal(filepath.Join(libDir, "cover.jpg")))
++					} else {
++						Expect(pls.ExternalImageURL).To(BeEmpty())
++					}
++				},
++				Entry("accepts an image inside the library",
++					func(lib, _ string) string { return filepath.Join(lib, "real.png") }, true),
++				Entry("accepts a relative link to an image inside the library",
++					func(_, _ string) string { return "real.png" }, true),
++				Entry("rejects an image outside the library",
++					func(_, out string) string { return filepath.Join(out, "secret.jpg") }, false),
++				Entry("rejects a non-image file outside the library",
++					func(_, out string) string { return filepath.Join(out, "passwd") }, false),
++				Entry("rejects a non-image file inside the library",
++					func(lib, _ string) string { return filepath.Join(lib, "config.ini") }, false),
++			)
++
++			It("accepts an #EXTALBUMARTURL image in a linked folder outside the library", func() {
++				tests.SkipOnWindows("symlink semantics")
++				libDir, outsideDir := GinkgoT().TempDir(), GinkgoT().TempDir()
++				Expect(os.WriteFile(filepath.Join(outsideDir, "cover.jpg"), []byte("image"), 0600)).To(Succeed())
++				Expect(os.Symlink(outsideDir, filepath.Join(libDir, "linked"))).To(Succeed())
++				mockLibRepo.SetData([]model.Library{{ID: 1, Path: libDir}})
++				ds.MockedMediaFile = &mockedMediaFileFromListRepo{data: []string{"test.mp3"}}
++				ps = playlists.NewPlaylists(ds, core.NewImageUploadService())
++				Expect(os.WriteFile(filepath.Join(libDir, "test.m3u"), []byte("#EXTALBUMARTURL:linked/cover.jpg\ntest.mp3\n"), 0600)).To(Succeed())
++
++				pls, err := ps.ImportFromFolder(ctx, &model.Folder{ID: "1", LibraryID: 1, LibraryPath: libDir}, "test.m3u")
++				Expect(err).ToNot(HaveOccurred())
++				Expect(pls.ExternalImageURL).To(Equal(filepath.Join(libDir, "linked", "cover.jpg")))
++			})
++
+ 			It("rejects #EXTALBUMARTURL pointing at a non-image file inside the library", func() {
+ 				tmpDir := GinkgoT().TempDir()
+ 				Expect(os.WriteFile(filepath.Join(tmpDir, "config.ini"), []byte("password=secret"), 0600)).To(Succeed())
+diff --git a/core/playlists/parse_m3u.go b/core/playlists/parse_m3u.go
+index defd1e68..053d9b64 100644
+--- a/core/playlists/parse_m3u.go
++++ b/core/playlists/parse_m3u.go
+@@ -3,8 +3,10 @@ package playlists
+ import (
+ 	"cmp"
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"io"
++	"io/fs"
+ 	"net/url"
+ 	"path/filepath"
+ 	"slices"
+@@ -319,6 +321,17 @@ func resolveImageURL(value string, folder *model.Folder, matcher *libraryMatcher
+ 	if !ok || (folder == nil && !owner.HasLibraryAccess(lib.ID)) {
+ 		return ""
+ 	}
++	f, target, err := model.OpenInLibrary(lib.Path, localPath)
++	if errors.Is(err, fs.ErrNotExist) {
++		// Kept: the artwork resolver checks the file again when it serves it.
++		return localPath
++	} else if err != nil {
++		return ""
++	}
++	f.Close()
++	if !model.IsImageFile(target) {
++		return ""
++	}
+ 	return localPath
+ }
+ 
+diff --git a/model/library_files.go b/model/library_files.go
+new file mode 100644
+index 00000000..97ba6790
+--- /dev/null
++++ b/model/library_files.go
+@@ -0,0 +1,78 @@
++package model
++
++import (
++	"errors"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"syscall"
++)
++
++// ErrOutsideLibrary is also returned for a file that is not a regular file, such as a named pipe.
++var ErrOutsideLibrary = errors.New("file resolves outside the library")
++
++// ErrFileChanged means the path was replaced after the file was opened, so a later attempt may succeed.
++var ErrFileChanged = errors.New("file changed while it was checked")
++
++// OpenInLibrary opens path, without blocking on a named pipe, and returns it only if CheckInLibrary accepts it.
++func OpenInLibrary(libPath, path string) (*os.File, string, error) {
++	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
++	if err != nil {
++		return nil, "", err
++	}
++	target, err := CheckInLibrary(libPath, path, f)
++	if err != nil {
++		f.Close()
++		return nil, "", err
++	}
++	return f, target, nil
++}
++
++// CheckInLibrary returns the file path resolves to, if f (opened from path) is that file and it is inside
++// libPath or inside path's own folder, which may be a linked folder outside the library.
++func CheckInLibrary(libPath, path string, f fs.File) (string, error) {
++	target, err := filepath.EvalSymlinks(path)
++	if err != nil {
++		return "", err
++	}
++	if target, err = filepath.Abs(target); err != nil {
++		return "", err
++	}
++	// Checked against the open file, so a link swapped after the open is caught.
++	openInfo, err := f.Stat()
++	if err != nil {
++		return "", err
++	}
++	if !openInfo.Mode().IsRegular() {
++		return "", ErrOutsideLibrary
++	}
++	// Lstat, so a link put back at target after it was resolved does not pass as target.
++	targetInfo, err := os.Lstat(target)
++	if err != nil {
++		return "", err
++	}
++	if !os.SameFile(openInfo, targetInfo) {
++		return "", ErrFileChanged
++	}
++	var rootErr error
++	for _, dir := range []string{libPath, filepath.Dir(path)} {
++		if dir == "" {
++			continue
++		}
++		root, err := filepath.EvalSymlinks(dir)
++		if err == nil {
++			root, err = filepath.Abs(root)
++		}
++		if err != nil {
++			rootErr = err
++			continue
++		}
++		if rel, err := filepath.Rel(root, target); err == nil && filepath.IsLocal(rel) {
++			return target, nil
++		}
++	}
++	if rootErr != nil {
++		return "", rootErr
++	}
++	return "", ErrOutsideLibrary
++}
+diff --git a/model/library_files_fifo_test.go b/model/library_files_fifo_test.go
+new file mode 100644
+index 00000000..838f0499
+--- /dev/null
++++ b/model/library_files_fifo_test.go
+@@ -0,0 +1,33 @@
++//go:build !windows
++
++package model_test
++
++import (
++	"os"
++	"path/filepath"
++	"syscall"
++
++	"github.com/navidrome/navidrome/model"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++var _ = Describe("OpenInLibrary", func() {
++	It("rejects a named pipe without waiting for a writer", func() {
++		fifo := filepath.Join(GinkgoT().TempDir(), "cover.jpg")
++		Expect(syscall.Mkfifo(fifo, 0600)).To(Succeed())
++		// Opening the pipe for read and write never blocks, and frees a reader that did.
++		DeferCleanup(func() {
++			if w, err := os.OpenFile(fifo, os.O_RDWR, 0); err == nil {
++				w.Close()
++			}
++		})
++
++		done := make(chan error, 1)
++		go func() {
++			_, _, err := model.OpenInLibrary(filepath.Dir(fifo), fifo)
++			done <- err
++		}()
++		Eventually(done).Should(Receive(MatchError(model.ErrOutsideLibrary)))
++	})
++})
+diff --git a/model/library_files_test.go b/model/library_files_test.go
+new file mode 100644
+index 00000000..9c1c941b
+--- /dev/null
++++ b/model/library_files_test.go
+@@ -0,0 +1,86 @@
++package model_test
++
++import (
++	"io/fs"
++	"os"
++	"path/filepath"
++
++	"github.com/navidrome/navidrome/model"
++	"github.com/navidrome/navidrome/tests"
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++var _ = Describe("CheckInLibrary", func() {
++	var lib, outside string
++
++	open := func(path string) *os.File {
++		GinkgoHelper()
++		f, err := os.Open(path)
++		Expect(err).ToNot(HaveOccurred())
++		DeferCleanup(f.Close)
++		return f
++	}
++	check := func(libPath, path string) (string, error) {
++		return model.CheckInLibrary(libPath, path, open(path))
++	}
++
++	BeforeEach(func() {
++		tests.SkipOnWindows("symlink semantics")
++		var err error
++		lib, err = filepath.EvalSymlinks(GinkgoT().TempDir())
++		Expect(err).ToNot(HaveOccurred())
++		outside, err = filepath.EvalSymlinks(GinkgoT().TempDir())
++		Expect(err).ToNot(HaveOccurred())
++		Expect(os.MkdirAll(filepath.Join(lib, "album"), 0700)).To(Succeed())
++		Expect(os.WriteFile(filepath.Join(lib, "real.jpg"), nil, 0600)).To(Succeed())
++		Expect(os.WriteFile(filepath.Join(outside, "secret"), nil, 0600)).To(Succeed())
++	})
++
++	It("returns the target of a link that stays inside the library", func() {
++		Expect(os.Symlink("../real.jpg", filepath.Join(lib, "album", "in.jpg"))).To(Succeed())
++		Expect(check(lib, filepath.Join(lib, "album", "in.jpg"))).To(Equal(filepath.Join(lib, "real.jpg")))
++	})
++
++	It("rejects a link that leads out of the library", func() {
++		Expect(os.Symlink(filepath.Join(outside, "secret"), filepath.Join(lib, "album", "out.jpg"))).To(Succeed())
++		_, err := check(lib, filepath.Join(lib, "album", "out.jpg"))
++		Expect(err).To(MatchError(model.ErrOutsideLibrary))
++	})
++
++	It("accepts a file in a linked folder outside the library", func() {
++		Expect(os.Symlink(outside, filepath.Join(lib, "linked"))).To(Succeed())
++		Expect(check(lib, filepath.Join(lib, "linked", "secret"))).To(Equal(filepath.Join(outside, "secret")))
++	})
++
++	It("resolves a library root that is itself a link", func() {
++		linkedLib := filepath.Join(outside, "music")
++		Expect(os.Symlink(lib, linkedLib)).To(Succeed())
++		Expect(os.Symlink(filepath.Join(lib, "real.jpg"), filepath.Join(lib, "album", "in.jpg"))).To(Succeed())
++		Expect(check(linkedLib, filepath.Join(linkedLib, "album", "in.jpg"))).To(Equal(filepath.Join(lib, "real.jpg")))
++	})
++
++	It("resolves a relative library root against the working directory", func() {
++		GinkgoT().Chdir(filepath.Dir(lib))
++		Expect(os.Symlink("../real.jpg", filepath.Join(lib, "album", "in.jpg"))).To(Succeed())
++		Expect(check(filepath.Base(lib), filepath.Join(lib, "album", "in.jpg"))).To(Equal(filepath.Join(lib, "real.jpg")))
++	})
++
++	It("does not treat the working directory as the library when no library matches", func() {
++		GinkgoT().Chdir(outside)
++		Expect(os.Symlink(filepath.Join(outside, "secret"), filepath.Join(lib, "album", "out.jpg"))).To(Succeed())
++		_, err := check("", filepath.Join(lib, "album", "out.jpg"))
++		Expect(err).To(MatchError(model.ErrOutsideLibrary))
++	})
++
++	It("returns the error of a library root it cannot resolve, not a rejection", func() {
++		Expect(os.Symlink("../real.jpg", filepath.Join(lib, "album", "in.jpg"))).To(Succeed())
++		_, err := check(filepath.Join(outside, "unmounted"), filepath.Join(lib, "album", "in.jpg"))
++		Expect(err).To(MatchError(fs.ErrNotExist))
++	})
++
++	It("rejects an open file that is not the one the path resolves to now", func() {
++		_, err := model.CheckInLibrary(lib, filepath.Join(lib, "real.jpg"), open(filepath.Join(outside, "secret")))
++		Expect(err).To(MatchError(model.ErrFileChanged))
++	})
++})

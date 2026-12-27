@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Mon, 21 Dec 2026 15:52:44 -0500
+Subject: [PATCH 31/51] Merge commit from fork
+
+* test(plugins): cover IPv6 zones in host address checks
+
+Add specs for addresses with an IPv6 zone in the plugin HTTP and WebSocket host
+services. They fail until the next commit.
+
+Signed-off-by: Deluan <deluan@navidrome.org>
+
+* fix(plugins): handle IPv6 zones in host address checks
+
+net.ParseIP does not accept an address with a zone, so the checks handled it as a
+hostname. Parse hosts with netip and drop the zone in all the checks, and refuse to
+dial an address that is not an IP.
+
+IP addresses are now compared only with "*" and with IP or CIDR entries in
+requiredHosts, not with name patterns like "*.example.com".
+
+Signed-off-by: Deluan <deluan@navidrome.org>
+
+---------
+
+Signed-off-by: Deluan <deluan@navidrome.org>
+(cherry picked from commit 39962aa147798e3221c55377931662636947ccdf)
+
+Adapted to v0.63.2: the host pattern helpers live in host_websocket.go and only the address tests of host_netguard_test.go apply.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ plugins/host_httpclient.go      |  2 +-
+ plugins/host_httpclient_test.go | 15 +++++++++++++
+ plugins/host_netguard.go        | 33 ++++++++++++++++++----------
+ plugins/host_netguard_test.go   | 38 +++++++++++++++++++++++++++++++++
+ plugins/host_websocket_test.go  |  6 ++++++
+ 5 files changed, 82 insertions(+), 12 deletions(-)
+ create mode 100644 plugins/host_netguard_test.go
+
+diff --git a/plugins/host_httpclient.go b/plugins/host_httpclient.go
+index 44215192..11ad72b9 100644
+--- a/plugins/host_httpclient.go
++++ b/plugins/host_httpclient.go
+@@ -202,7 +202,7 @@ func isPrivateOrLoopback(hostname string) bool {
+ 	if strings.EqualFold(hostname, "localhost") {
+ 		return true
+ 	}
+-	ip := net.ParseIP(hostname)
++	ip := parseHostIP(hostname)
+ 	if ip == nil {
+ 		return false
+ 	}
+diff --git a/plugins/host_httpclient_test.go b/plugins/host_httpclient_test.go
+index 0f35152a..bedea709 100644
+--- a/plugins/host_httpclient_test.go
++++ b/plugins/host_httpclient_test.go
+@@ -131,6 +131,16 @@ var _ = Describe("httpServiceImpl", func() {
+ 			Expect(err.Error()).To(ContainSubstring("private/loopback"))
+ 		})
+ 
++		DescribeTable("should block loopback and link-local IPs that carry an IPv6 zone",
++			func(hostname string) {
++				_, err := svc.Send(GinkgoT().Context(), host.HTTPRequest{Method: "GET", URL: "http://" + hostname + ":12345", TimeoutMs: 1000})
++				Expect(err).To(MatchError(ContainSubstring("private/loopback")))
++			},
++			Entry("IPv4-mapped loopback", "[::ffff:127.0.0.1%25lo]"),
++			Entry("IPv6 loopback", "[::1%25lo]"),
++			Entry("IPv4-mapped link-local", "[::ffff:169.254.169.254%250]"),
++		)
++
+ 		It("should allow requests to public hostnames", func() {
+ 			// This will fail at the network level (connection refused or DNS),
+ 			// but it should NOT fail with a "private/loopback" error
+@@ -437,6 +447,11 @@ var _ = Describe("httpServiceImpl", func() {
+ 			Expect(resp).To(BeNil())
+ 		})
+ 
++		It("blocks an IP whose zone matches a wildcard entry", func() {
++			_, err := svc.Send(GinkgoT().Context(), host.HTTPRequest{Method: "GET", URL: "http://[::ffff:127.0.0.1%25x.allowed.org]:12345", TimeoutMs: 1000})
++			Expect(err).To(MatchError(ContainSubstring("not allowed")))
++		})
++
+ 		It("blocks a private IP reached via a hostname allowlist entry (rebinding protection)", func() {
+ 			// Allowlisting a name authorizes the external service, not whatever private
+ 			// IP it may resolve or rebind to. Only literal IP/CIDR entries do that.
+diff --git a/plugins/host_netguard.go b/plugins/host_netguard.go
+index 2bf7f29d..5521ab1d 100644
+--- a/plugins/host_netguard.go
++++ b/plugins/host_netguard.go
+@@ -3,6 +3,7 @@ package plugins
+ import (
+ 	"fmt"
+ 	"net"
++	"net/netip"
+ 	"slices"
+ 
+ 	"github.com/navidrome/navidrome/utils/netguard"
+@@ -18,8 +19,11 @@ func checkPrivateDial(requiredHosts []string, address string) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	ip := net.ParseIP(host)
+-	if ip == nil || !netguard.IsPrivateIP(ip) {
++	ip := parseHostIP(host)
++	if ip == nil {
++		return fmt.Errorf("dial to %q blocked: not a valid IP address", address)
++	}
++	if !netguard.IsPrivateIP(ip) {
+ 		return nil
+ 	}
+ 	for _, entry := range requiredHosts {
+@@ -31,16 +35,23 @@ func checkPrivateDial(requiredHosts []string, address string) error {
+ }
+ 
+ func isHostInAllowlist(requiredHosts []string, hostname string) bool {
+-	ip := net.ParseIP(hostname)
+-	for _, pattern := range requiredHosts {
+-		if matchHostPattern(pattern, hostname) {
+-			return true
+-		}
+-		if ip != nil && ipMatchesEntry(pattern, ip) {
+-			return true
++	ip := parseHostIP(hostname)
++	return slices.ContainsFunc(requiredHosts, func(entry string) bool {
++		// A zone is free text, so "::1%x.example.com" would match the name pattern "*.example.com".
++		if ip != nil && entry != "*" {
++			return ipMatchesEntry(entry, ip)
+ 		}
++		return matchHostPattern(entry, hostname)
++	})
++}
++
++// parseHostIP returns nil if host is not an IP. It drops the IPv6 zone, which net.ParseIP rejects but dialers accept.
++func parseHostIP(host string) net.IP {
++	addr, err := netip.ParseAddr(host)
++	if err != nil {
++		return nil
+ 	}
+-	return false
++	return addr.WithZone("").AsSlice()
+ }
+ 
+ // ipMatchesEntry reports whether a requiredHosts entry is a literal IP or CIDR
+@@ -49,7 +60,7 @@ func ipMatchesEntry(entry string, ip net.IP) bool {
+ 	if _, cidr, err := net.ParseCIDR(entry); err == nil {
+ 		return cidr.Contains(ip)
+ 	}
+-	if entryIP := net.ParseIP(entry); entryIP != nil {
++	if entryIP := parseHostIP(entry); entryIP != nil {
+ 		return entryIP.Equal(ip)
+ 	}
+ 	return false
+diff --git a/plugins/host_netguard_test.go b/plugins/host_netguard_test.go
+new file mode 100644
+index 00000000..1b515a13
+--- /dev/null
++++ b/plugins/host_netguard_test.go
+@@ -0,0 +1,38 @@
++package plugins
++
++import (
++	. "github.com/onsi/ginkgo/v2"
++	. "github.com/onsi/gomega"
++)
++
++var _ = Describe("host_netguard", func() {
++	DescribeTable("checkPrivateDial",
++		func(requiredHosts []string, address string, allowed bool) {
++			err := checkPrivateDial(requiredHosts, address)
++			if allowed {
++				Expect(err).ToNot(HaveOccurred())
++			} else {
++				Expect(err).To(MatchError(ContainSubstring("blocked")))
++			}
++		},
++		Entry("blocks IPv6 loopback with a zone", nil, "[::1%lo]:80", false),
++		// Go's dialer reports an IPv4-mapped address with a zone in this form.
++		Entry("blocks IPv4 loopback with a zone", nil, "127.0.0.1%lo:80", false),
++		Entry("allows public IPv6 with a zone", nil, "[2606:4700:4700::1111%eth0]:443", true),
++		Entry("allows a zoned address covered by a CIDR entry", []string{"fe80::/10"}, "[fe80::1%eth0]:80", true),
++		Entry("allows a zoned address listed with its zone", []string{"fe80::1%eth0"}, "[fe80::1%eth0]:80", true),
++		Entry("blocks a zoned address outside the CIDR entry", []string{"fd00::/8"}, "[fe80::1%eth0]:80", false),
++	)
++
++	DescribeTable("isHostInAllowlist",
++		func(requiredHosts []string, hostname string, expected bool) {
++			Expect(isHostInAllowlist(requiredHosts, hostname)).To(Equal(expected))
++		},
++		Entry("a zone does not match a name wildcard", []string{"*.example.com"}, "::ffff:93.184.216.34%x.example.com", false),
++		Entry("a name matches a name wildcard", []string{"*.example.com"}, "x.example.com", true),
++		Entry("'*' matches an IP", []string{"*"}, "::1%lo", true),
++		Entry("an IP entry matches with a zone", []string{"::1"}, "::1%lo", true),
++		Entry("an entry with a zone matches", []string{"fe80::1%eth0"}, "fe80::1%eth0", true),
++		Entry("a CIDR entry matches an IPv4-mapped address", []string{"10.0.0.0/8"}, "::ffff:10.0.0.1", true),
++	)
++})
+diff --git a/plugins/host_websocket_test.go b/plugins/host_websocket_test.go
+index 6da2a2c3..dca0211d 100644
+--- a/plugins/host_websocket_test.go
++++ b/plugins/host_websocket_test.go
+@@ -535,6 +535,12 @@ var _ = Describe("WebSocketService", Ordered, func() {
+ 			Expect(err).To(MatchError(ContainSubstring("private/loopback")))
+ 		})
+ 
++		It("blocks a loopback IP whose zone matches a wildcard entry", func() {
++			testService.requiredHosts = []string{"*.example.com"}
++			_, err := testService.Connect(GinkgoT().Context(), "ws://[::ffff:127.0.0.1%25x.example.com]:"+serverPort(), nil, "")
++			Expect(err).To(MatchError(ContainSubstring("not allowed")))
++		})
++
+ 		It("allows loopback when a CIDR entry covers it", func() {
+ 			testService.requiredHosts = []string{"127.0.0.0/8"}
+ 			_, err := testService.Connect(GinkgoT().Context(), "ws://127.0.0.1:"+serverPort(), nil, "")

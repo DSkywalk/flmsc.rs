@@ -10,16 +10,13 @@ use std::time::Duration;
 /// Size of the cover shown by the desktop.
 const COVER_SIZE: u32 = 300;
 
-/// Handle of the window for the media keys of Windows; other systems don't need it.
-pub fn window_handle(context: &eframe::CreationContext) -> Option<isize> {
-    #[cfg(target_os = "windows")]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(RawWindowHandle::Win32(handle)) = context.window_handle().map(|h| h.as_raw()) {
-            return Some(handle.hwnd.get());
-        }
-    }
-    _ = context;
+/// Handle of a window for the media keys of Windows; other systems don't need it.
+///
+/// It isn't the one of the app because the keys have to work when that one is closed.
+pub fn window_handle() -> Option<isize> {
+    #[cfg(windows)]
+    return super::messages::hidden_window();
+    #[cfg(not(windows))]
     None
 }
 

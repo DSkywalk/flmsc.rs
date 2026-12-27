@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Sat, 28 Nov 2026 21:15:33 -0500
+Subject: [PATCH 25/51] fix(lyrics): cap the size of sidecar lyrics files
+ (#6576)
+
+(cherry picked from commit 91791ed038bd864d4f666459760c021dd4070dec)
+
+Adapted to v0.63.2: the test does not check the log.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/lyrics/sources.go      | 10 +++++++++-
+ core/lyrics/sources_test.go | 34 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/core/lyrics/sources.go b/core/lyrics/sources.go
+index 23c20122..372c3f51 100644
+--- a/core/lyrics/sources.go
++++ b/core/lyrics/sources.go
+@@ -14,6 +14,10 @@ import (
+ 	"github.com/navidrome/navidrome/utils/ioutils"
+ )
+ 
++// maxLyricsFileSize keeps a huge sidecar file from exhausting memory. It is the same as the
++// lyrics tag's default maxLength in resources/mappings.yaml, which caps embedded lyrics.
++var maxLyricsFileSize int64 = 1 << 20
++
+ func fromEmbedded(ctx context.Context, mf *model.MediaFile) (model.LyricList, error) {
+ 	if mf.Lyrics != "" {
+ 		log.Trace(ctx, "embedded lyrics found in file", "title", mf.Title)
+@@ -48,10 +52,14 @@ func fromExternalFile(ctx context.Context, mf *model.MediaFile, suffix string) (
+ 	}
+ 	defer f.Close()
+ 
+-	contents, err := io.ReadAll(ioutils.UTF8Reader(f))
++	contents, err := io.ReadAll(io.LimitReader(ioutils.UTF8Reader(f), maxLyricsFileSize+1))
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if int64(len(contents)) > maxLyricsFileSize {
++		log.Warn(ctx, "Ignoring lyrics file larger than the size cap", "maxSize", maxLyricsFileSize)
++		return nil, nil
++	}
+ 
+ 	list, err := model.ParseLyrics(ctx, suffix, "xxx", contents)
+ 	if err != nil {
+diff --git a/core/lyrics/sources_test.go b/core/lyrics/sources_test.go
+index 7c7922bf..89675723 100644
+--- a/core/lyrics/sources_test.go
++++ b/core/lyrics/sources_test.go
+@@ -3,7 +3,9 @@ package lyrics
+ import (
+ 	"context"
+ 	"encoding/json"
++	"os"
+ 	"path/filepath"
++	"strings"
+ 
+ 	"github.com/navidrome/navidrome/model"
+ 	. "github.com/onsi/ginkgo/v2"
+@@ -73,6 +75,38 @@ var _ = Describe("sources", func() {
+ 			return &model.MediaFile{LibraryPath: fixturesDir, Path: name}
+ 		}
+ 
++		Context("with a size cap", func() {
++			const lyricLine = "[00:01.00]Some line\n" // 20 bytes
++
++			BeforeEach(func() {
++				prevMax := maxLyricsFileSize
++				maxLyricsFileSize = 2 * int64(len(lyricLine))
++				DeferCleanup(func() { maxLyricsFileSize = prevMax })
++			})
++
++			lyricsOfSize := func(lines int) (model.LyricList, error) {
++				dir := GinkgoT().TempDir()
++				contents := strings.Repeat(lyricLine, lines)
++				Expect(os.WriteFile(filepath.Join(dir, "song.lrc"), []byte(contents), 0600)).To(Succeed())
++				return fromExternalFile(ctx, &model.MediaFile{LibraryPath: dir, Path: "song.mp3"}, ".lrc")
++			}
++
++			It("reads a file at the cap", func() {
++				lyrics, err := lyricsOfSize(2)
++
++				Expect(err).ToNot(HaveOccurred())
++				Expect(lyrics).To(HaveLen(1))
++				Expect(lyrics[0].Line).To(HaveLen(2))
++			})
++
++			It("ignores a file over the cap", func() {
++				lyrics, err := lyricsOfSize(3)
++
++				Expect(err).ToNot(HaveOccurred())
++				Expect(lyrics).To(BeNil())
++			})
++		})
++
+ 		It("should return nil for lyrics that don't exist", func() {
+ 			lyrics, err := fromExternalFile(ctx, mf("01 Invisible (RED) Edit Version.mp3"), ".lrc")
+ 

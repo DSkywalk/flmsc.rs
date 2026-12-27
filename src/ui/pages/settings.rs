@@ -117,15 +117,20 @@ impl App {
         }
 
         self.section(ui, "Reproducción");
-        let rows = group(ui, 2);
+        // A Mac doesn't attend the icon next to the clock without a window.
+        let can_stay = !cfg!(target_os = "macos");
+        let rows = group(ui, 1 + usize::from(can_stay));
         let right = option(ui, rows[0], "DJ automático", DJ_ABOUT, 56.0);
         if switch_at(ui, right, self.settings.dj, "dj") {
             self.set_dj(!self.settings.dj);
         }
-        let description = "La música sigue y el icono queda junto al reloj";
-        let right = option(ui, rows[1], "Seguir sonando al cerrar la ventana", description, 56.0);
-        if switch_at(ui, right, self.settings.keep_playing, "keep-playing") {
-            self.settings.keep_playing = !self.settings.keep_playing;
+        if can_stay {
+            let label = "Seguir sonando al cerrar la ventana";
+            let description = "La música sigue y el icono queda junto al reloj";
+            let right = option(ui, rows[1], label, description, 56.0);
+            if switch_at(ui, right, self.settings.keep_playing, "keep-playing") {
+                self.settings.keep_playing = !self.settings.keep_playing;
+            }
         }
 
         self.section(ui, "Cuenta");
@@ -174,7 +179,7 @@ impl App {
             }
         } else {
             let check = button("Buscar actualizaciones", Look::Default).size(42.0, MD);
-            let check = check.enabled(updater::is_configured());
+            let check = check.enabled(updater::is_supported());
             let check = check.busy(self.updates.status == UpdateStatus::Checking);
             if check.show_right(ui, &mut self.images, right).0 {
                 self.check_updates(true);

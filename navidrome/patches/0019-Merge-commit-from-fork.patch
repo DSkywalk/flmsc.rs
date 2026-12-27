@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Wed, 18 Nov 2026 12:33:16 -0500
+Subject: [PATCH 19/51] Merge commit from fork
+
+* fix(playlists): bound the M3U playlist upload size
+
+Uploading an M3U to POST /api/playlist had no limit on body size or entry
+count. Every entry, duplicates included, was kept in memory, copied into the
+playlist, saved and written back in the response, so one large upload could
+use enough memory to stop the server.
+
+The upload body is now capped at 32 MiB and the import at 50,000 entries.
+Both return 413 and nothing is saved. Read errors from the body are no longer
+dropped by the line scanner, so a cut-off body does not save a partial
+playlist. Playlists imported from disk by the scanner keep no entry cap,
+because real on-disk playlists can be larger (90k+ tracks).
+
+* refactor(playlists): map upload limit errors in writePlaylistError
+
+The 413 mapping for oversized or too-long M3U uploads now lives in
+writePlaylistError with the other playlist error statuses, so the upload
+handler has a single error path. The bare 0 passed to parseM3U for on-disk
+playlists is now the named noEntryLimit.
+
+* fix(playlists): run M3U upload imports one at a time
+
+One upload at the 50,000 entry limit can peak at a few hundred MB, so
+several sent together could still use up a small server's memory. Upload
+imports now take a single package-wide slot before reading the body. Other
+uploads wait for it, or return when their request is cancelled. Measured on a
+live server: three concurrent 50,000-entry uploads peaked at 1,030 MB before
+this change and 553 MB after.
+
+(cherry picked from commit a0c0992b4aa144553098f9583e278d75efc20269)
+
+Adapted to v0.63.2: brings the writePlaylistError helper, used here only for the upload of playlists.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ core/playlists/import.go           | 42 ++++++++++++++--
+ core/playlists/import_test.go      | 77 ++++++++++++++++++++++++++++++
+ core/playlists/parse_m3u.go        |  8 +++-
+ server/nativeapi/playlists.go      | 21 +++++++-
+ server/nativeapi/playlists_test.go | 55 +++++++++++++++++++++
+ 5 files changed, 197 insertions(+), 6 deletions(-)
+
+diff --git a/core/playlists/import.go b/core/playlists/import.go
+index 9d3ecabc..1bfdfbb8 100644
+--- a/core/playlists/import.go
++++ b/core/playlists/import.go
+@@ -59,7 +59,7 @@ func (s *playlists) ImportFile(ctx context.Context, absolutePath string, sync bo
+ 	defer file.Close()
+ 
+ 	reader := ioutils.UTF8Reader(file)
+-	if err := s.parseM3U(ctx, pls, nil, reader); err != nil {
++	if err := s.parseM3U(ctx, pls, nil, reader, noEntryLimit); err != nil {
+ 		return nil, err
+ 	}
+ 	if err := s.updatePlaylist(ctx, pls, sync); err != nil {
+@@ -107,14 +107,50 @@ func (s *playlists) importFromFolder(ctx context.Context, folder *model.Folder,
+ 	return pls, err
+ }
+ 
++// noEntryLimit is passed to parseM3U for on-disk playlists.
++const noEntryLimit = 0
++
++// MaxImportM3UEntries caps uploads only: on-disk playlists in the scanner can legitimately be larger.
++const MaxImportM3UEntries = 50_000
++
++// ErrTooManyEntries is returned by ImportM3U when the playlist has more than MaxImportM3UEntries entries.
++var ErrTooManyEntries = errors.New("playlist has too many entries")
++
++// importM3USlot runs one upload import at a time, so concurrent uploads cannot stack their memory use.
++var importM3USlot = make(chan struct{}, 1)
++
++// errReader keeps the first read error, which the line scanner in parseM3U drops.
++type errReader struct {
++	r   io.Reader
++	err error
++}
++
++func (e *errReader) Read(p []byte) (int, error) {
++	n, err := e.r.Read(p)
++	if err != nil && !errors.Is(err, io.EOF) && e.err == nil {
++		e.err = err
++	}
++	return n, err
++}
++
+ func (s *playlists) ImportM3U(ctx context.Context, reader io.Reader) (*model.Playlist, error) {
++	select {
++	case importM3USlot <- struct{}{}:
++		defer func() { <-importM3USlot }()
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
+ 	owner, _ := request.UserFrom(ctx)
+ 	pls := &model.Playlist{
+ 		OwnerID: owner.ID,
+ 		Public:  false,
+ 		Sync:    false,
+ 	}
+-	err := s.parseM3U(ctx, pls, nil, reader)
++	body := &errReader{r: reader}
++	err := s.parseM3U(ctx, pls, nil, body, MaxImportM3UEntries)
++	if err == nil {
++		err = body.err
++	}
+ 	if err != nil {
+ 		log.Error(ctx, "Error parsing playlist", err)
+ 		return nil, err
+@@ -145,7 +181,7 @@ func (s *playlists) parsePlaylist(ctx context.Context, playlistFile string, fold
+ 	case ".nsp":
+ 		err = s.parseNSP(ctx, pls, reader)
+ 	default:
+-		err = s.parseM3U(ctx, pls, folder, reader)
++		err = s.parseM3U(ctx, pls, folder, reader, noEntryLimit)
+ 	}
+ 	return pls, err
+ }
+diff --git a/core/playlists/import_test.go b/core/playlists/import_test.go
+index 87165d82..1f6cf7c6 100644
+--- a/core/playlists/import_test.go
++++ b/core/playlists/import_test.go
+@@ -2,11 +2,14 @@ package playlists_test
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
++	"io"
+ 	"os"
+ 	"path/filepath"
+ 	"strconv"
+ 	"strings"
++	"testing/iotest"
+ 	"time"
+ 
+ 	"github.com/navidrome/navidrome/conf"
+@@ -858,6 +861,73 @@ var _ = Describe("Playlists - Import", func() {
+ 			Expect(pls.Tracks[2].Path).To(Equal("album2/test2.mp3"))
+ 		})
+ 
++		Describe("entry limit", func() {
++			repeat := func(n int) string {
++				return strings.Repeat("/music/tests/test.mp3\n", n)
++			}
++			BeforeEach(func() {
++				repo.data = []string{"tests/test.mp3"}
++			})
++
++			It("imports a playlist with exactly the maximum number of entries, duplicates included", func() {
++				pls, err := ps.ImportM3U(ctx, strings.NewReader(repeat(playlists.MaxImportM3UEntries)))
++				Expect(err).ToNot(HaveOccurred())
++				Expect(pls.Tracks).To(HaveLen(playlists.MaxImportM3UEntries))
++			})
++
++			It("rejects a playlist over the maximum without saving it", func() {
++				_, err := ps.ImportM3U(ctx, strings.NewReader(repeat(playlists.MaxImportM3UEntries+1)))
++				Expect(err).To(MatchError(playlists.ErrTooManyEntries))
++				Expect(mockPlsRepo.Last).To(BeNil())
++			})
++
++			It("does not cap playlists imported from disk", func() {
++				tmpDir := GinkgoT().TempDir()
++				libDir := filepath.Join(tmpDir, "music")
++				Expect(os.Mkdir(libDir, 0755)).To(Succeed())
++				mockLibRepo.SetData([]model.Library{{ID: 1, Path: libDir}})
++				plsFile := filepath.Join(tmpDir, "big.m3u")
++				content := strings.Repeat(libDir+"/tests/test.mp3\n", playlists.MaxImportM3UEntries+1)
++				Expect(os.WriteFile(plsFile, []byte(content), 0600)).To(Succeed())
++
++				pls, err := ps.ImportFile(ctx, plsFile, false)
++				Expect(err).ToNot(HaveOccurred())
++				Expect(pls.Tracks).To(HaveLen(playlists.MaxImportM3UEntries + 1))
++			})
++		})
++
++		It("makes a second upload wait for the running one, without reading its body", func() {
++			repo.data = []string{"tests/test.mp3"}
++			pr, pw := io.Pipe()
++			firstDone := make(chan error, 1)
++			go func() {
++				_, err := ps.ImportM3U(ctx, pr)
++				firstDone <- err
++			}()
++			_, err := pw.Write([]byte("/music/tests/test.mp3\n"))
++			Expect(err).ToNot(HaveOccurred())
++
++			waiting, cancel := context.WithCancel(ctx)
++			cancel()
++			second := &readRecorder{}
++			_, err = ps.ImportM3U(waiting, second)
++			Expect(err).To(MatchError(context.Canceled))
++			Expect(second.read).To(BeFalse())
++
++			Expect(pw.Close()).To(Succeed())
++			Eventually(firstDone).Should(Receive(BeNil()))
++		})
++
++		It("fails on a read error instead of saving a truncated playlist", func() {
++			repo.data = []string{"tests/test.mp3"}
++			readErr := errors.New("body too large")
++			body := io.MultiReader(strings.NewReader("/music/tests/test.mp3\n"), iotest.ErrReader(readErr))
++
++			_, err := ps.ImportM3U(ctx, body)
++			Expect(err).To(MatchError(readErr))
++			Expect(mockPlsRepo.Last).To(BeNil())
++		})
++
+ 		It("is case-insensitive when comparing paths", func() {
+ 			repo.data = []string{
+ 				"abc/tEsT1.Mp3",
+@@ -1114,3 +1184,10 @@ func (m *mockFolderRepoForImport) GetByPath(_ model.Library, _ string) (*model.F
+ 	}
+ 	return nil, model.ErrNotFound
+ }
++
++type readRecorder struct{ read bool }
++
++func (r *readRecorder) Read([]byte) (int, error) {
++	r.read = true
++	return 0, io.EOF
++}
+diff --git a/core/playlists/parse_m3u.go b/core/playlists/parse_m3u.go
+index 45f8c5f9..defd1e68 100644
+--- a/core/playlists/parse_m3u.go
++++ b/core/playlists/parse_m3u.go
+@@ -19,13 +19,15 @@ import (
+ 	"golang.org/x/text/unicode/norm"
+ )
+ 
+-func (s *playlists) parseM3U(ctx context.Context, pls *model.Playlist, folder *model.Folder, reader io.Reader) error {
++// parseM3U fails with ErrTooManyEntries if maxEntries > 0 and the playlist has more audio entries.
++func (s *playlists) parseM3U(ctx context.Context, pls *model.Playlist, folder *model.Folder, reader io.Reader, maxEntries int) error {
+ 	mediaFileRepository := s.ds.MediaFile(ctx)
+ 	resolver, err := newPathResolver(ctx, s.ds)
+ 	if err != nil {
+ 		return err
+ 	}
+ 	var mfs model.MediaFiles
++	entries := 0
+ 	// Chunk size of 100 lines, as each line can generate up to 4 lookup candidates
+ 	// (NFC/NFD × raw/lowercase), and SQLite has a max expression tree depth of 1000.
+ 	for lines := range slice.CollectChunks(slice.LinesFrom(reader), 100) {
+@@ -54,6 +56,10 @@ func (s *playlists) parseM3U(ctx context.Context, pls *model.Playlist, folder *m
+ 			}
+ 			filteredLines = append(filteredLines, line)
+ 		}
++		entries += len(filteredLines)
++		if maxEntries > 0 && entries > maxEntries {
++			return fmt.Errorf("%w (limit is %d)", ErrTooManyEntries, maxEntries)
++		}
+ 		resolvedPaths, err := resolver.resolvePaths(ctx, folder, filteredLines)
+ 		if err != nil {
+ 			log.Warn(ctx, "Error resolving paths in playlist", "playlist", pls.Name, err)
+diff --git a/server/nativeapi/playlists.go b/server/nativeapi/playlists.go
+index 83a635d7..e2d64f3f 100644
+--- a/server/nativeapi/playlists.go
++++ b/server/nativeapi/playlists.go
+@@ -19,6 +19,20 @@ import (
+ 	"github.com/navidrome/navidrome/utils/str"
+ )
+ 
++// writePlaylistError maps a playlist service error to an HTTP status, or defaultStatus if unknown.
++func writePlaylistError(w http.ResponseWriter, err error, defaultStatus int) {
++	switch {
++	case errors.Is(err, model.ErrNotFound):
++		http.Error(w, err.Error(), http.StatusNotFound)
++	case errors.Is(err, model.ErrNotAuthorized):
++		http.Error(w, err.Error(), http.StatusForbidden)
++	case errors.Is(err, playlists.ErrTooManyEntries), errors.As(err, new(*http.MaxBytesError)):
++		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
++	default:
++		http.Error(w, err.Error(), defaultStatus)
++	}
++}
++
+ type restHandler = func(rest.RepositoryConstructor, ...rest.Logger) http.HandlerFunc
+ 
+ func playlistTracksHandler(pls playlists.Playlists, handler restHandler, refreshSmartPlaylist func(*http.Request) bool) http.HandlerFunc {
+@@ -50,14 +64,17 @@ func getPlaylistTrack(pls playlists.Playlists) http.HandlerFunc {
+ 	return playlistTracksHandler(pls, rest.Get, func(*http.Request) bool { return true })
+ }
+ 
++// maxM3UUploadSize fits playlists.MaxImportM3UEntries entries with long paths and #EXTINF lines.
++const maxM3UUploadSize = 32 << 20
++
+ func createPlaylistFromM3U(pls playlists.Playlists) http.HandlerFunc {
+ 	return func(w http.ResponseWriter, r *http.Request) {
+ 		ctx := r.Context()
+-		pl, err := pls.ImportM3U(ctx, r.Body)
++		pl, err := pls.ImportM3U(ctx, http.MaxBytesReader(w, r.Body, maxM3UUploadSize))
+ 		if err != nil {
+ 			log.Error(r.Context(), "Error parsing playlist", err)
+ 			// TODO: consider returning StatusBadRequest for playlists that are malformed
+-			http.Error(w, err.Error(), http.StatusInternalServerError)
++			writePlaylistError(w, err, http.StatusInternalServerError)
+ 			return
+ 		}
+ 		w.WriteHeader(http.StatusCreated)
+diff --git a/server/nativeapi/playlists_test.go b/server/nativeapi/playlists_test.go
+index 1282a540..c79f7bb8 100644
+--- a/server/nativeapi/playlists_test.go
++++ b/server/nativeapi/playlists_test.go
+@@ -3,9 +3,11 @@ package nativeapi
+ import (
+ 	"context"
+ 	"encoding/json"
++	"fmt"
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/deluan/rest"
+@@ -215,6 +217,54 @@ var _ = Describe("handleExportPlaylist", func() {
+ 	})
+ })
+ 
++var _ = Describe("createPlaylistFromM3U", func() {
++	// Drains the body like the real importer, so the size limit is hit while reading.
++	drainingImport := func(_ context.Context, reader io.Reader) (*model.Playlist, error) {
++		if _, err := io.Copy(io.Discard, reader); err != nil {
++			return nil, err
++		}
++		pl := &model.Playlist{Name: "Uploaded"}
++		pl.AddMediaFiles(model.MediaFiles{{ID: "1", Path: "/music/song.mp3", Title: "Song"}})
++		return pl, nil
++	}
++	upload := func(svc *mockPlaylistsService, body io.Reader) *httptest.ResponseRecorder {
++		req := httptest.NewRequest(http.MethodPost, "/playlist", body)
++		req.Header.Set("Content-Type", "audio/x-mpegurl")
++		w := httptest.NewRecorder()
++		createPlaylistFromM3U(svc).ServeHTTP(w, req)
++		return w
++	}
++
++	It("creates the playlist and returns it as M3U", func() {
++		w := upload(&mockPlaylistsService{importM3UFn: drainingImport}, strings.NewReader("/music/song.mp3\n"))
++
++		Expect(w.Code).To(Equal(http.StatusCreated))
++		Expect(w.Body.String()).To(ContainSubstring("/music/song.mp3"))
++	})
++
++	It("rejects a body larger than the upload limit", func() {
++		body := strings.NewReader(strings.Repeat("x", maxM3UUploadSize+1))
++		w := upload(&mockPlaylistsService{importM3UFn: drainingImport}, body)
++
++		Expect(w.Code).To(Equal(http.StatusRequestEntityTooLarge))
++	})
++})
++
++var _ = Describe("writePlaylistError", func() {
++	DescribeTable("maps a service error to an HTTP status",
++		func(err error, expected int) {
++			w := httptest.NewRecorder()
++			writePlaylistError(w, err, http.StatusBadRequest)
++			Expect(w.Code).To(Equal(expected))
++		},
++		Entry("not found -> 404", model.ErrNotFound, http.StatusNotFound),
++		Entry("not authorized -> 403", model.ErrNotAuthorized, http.StatusForbidden),
++		Entry("too many entries -> 413", fmt.Errorf("wrapped: %w", playlists.ErrTooManyEntries), http.StatusRequestEntityTooLarge),
++		Entry("body too large -> 413", &http.MaxBytesError{Limit: 1}, http.StatusRequestEntityTooLarge),
++		Entry("unrecognized -> default", model.ErrValidation, http.StatusBadRequest),
++	)
++})
++
+ type mockPlaylistTrackRepo struct {
+ 	model.PlaylistTrackRepository
+ 	tracks model.PlaylistTracks
+@@ -251,6 +301,11 @@ type mockPlaylistsService struct {
+ 	playlist      *model.Playlist
+ 	removeImageFn func(ctx context.Context, id string) error
+ 	setImageFn    func(ctx context.Context, id string, reader io.Reader, ext string) error
++	importM3UFn   func(ctx context.Context, reader io.Reader) (*model.Playlist, error)
++}
++
++func (m *mockPlaylistsService) ImportM3U(ctx context.Context, reader io.Reader) (*model.Playlist, error) {
++	return m.importM3UFn(ctx, reader)
+ }
+ 
+ func (m *mockPlaylistsService) RemoveImage(ctx context.Context, id string) error {

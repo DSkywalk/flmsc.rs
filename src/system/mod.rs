@@ -6,5 +6,7 @@ pub mod feishin;
 pub mod glibc;
 pub mod instance;
 pub mod media;
+#[cfg(windows)]
+mod messages;
 pub mod secrets;
 pub mod tray;

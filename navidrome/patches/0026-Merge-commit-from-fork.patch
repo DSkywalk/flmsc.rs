@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Deluan=20Quint=C3=A3o?= <deluan@navidrome.org>
+Date: Sun, 29 Nov 2026 12:37:59 -0500
+Subject: [PATCH 26/51] Merge commit from fork
+
+* fix(server): accept the reverse-proxy user header only on same-origin requests
+
+The proxy derives the ExtAuth user header from a credential the browser holds (a session
+cookie or cached BasicAuth), and browsers attach it to requests other sites start too. The
+native API and the Subsonic API now ignore the header when the browser marks the request as
+started by another site: Sec-Fetch-Site same-site or cross-site, or, without Fetch Metadata,
+an Origin whose host differs from the request host. These are the rules of
+http.CrossOriginProtection, applied to every method because Subsonic writes are GET requests.
+
+The Subsonic API also ignores the header for f=jsonp, because any page can read a JSONP
+response and plain-HTTP script loads send no Origin. JSONP clients can still send their own
+Subsonic credentials.
+
+Non-browser clients send none of these headers and keep working. The web UI is not affected:
+its requests are same-origin and carry their own JWT and Subsonic credentials. The index page
+still logs in from the header, so links from other sites (dashboards) keep working.
+
+* refactor(server): make the same-origin check the default for the ExtAuth header
+
+UsernameFromExtAuthHeader now applies the same-origin check itself, so a new caller gets the
+safe behavior by default. Only the index page login uses the unchecked variant, so links from
+other sites still log in. isCrossOrigin now calls http.CrossOriginProtection.Check on a POST
+copy of the request instead of copying its rules. The Subsonic JSONP check reads the query only
+when the header gave a username, and logs a warning when it drops the header, as the
+cross-origin check does. The tests use a flatter table and cover the index page case.
+
+(cherry picked from commit af8d557b91c295c3b14890494430e4d644bd1d93)
+
+Adapted to v0.63.2: the tests use the test repositories of this version.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ server/auth.go                      | 24 +++++++++-
+ server/auth_test.go                 | 73 +++++++++++++++++++++++++++++
+ server/subsonic/middlewares.go      |  8 +++-
+ server/subsonic/middlewares_test.go | 23 +++++++++
+ 4 files changed, 126 insertions(+), 2 deletions(-)
+
+diff --git a/server/auth.go b/server/auth.go
+index 820ba734..61d529af 100644
+--- a/server/auth.go
++++ b/server/auth.go
+@@ -207,7 +207,20 @@ func UsernameFromToken(r *http.Request) string {
+ 	return sub
+ }
+ 
++// UsernameFromExtAuthHeader ignores the header on requests that another site started. The proxy derives the
++// header from a browser credential, and browsers attach it to those requests too.
+ func UsernameFromExtAuthHeader(r *http.Request) string {
++	username := usernameFromExtAuthHeaderAnyOrigin(r)
++	if username != "" && isCrossOrigin(r) {
++		log.Warn(r.Context(), "Ignoring ExtAuth.UserHeader on a request started by another site", "username", username,
++			"secFetchSite", r.Header.Get("Sec-Fetch-Site"), "origin", r.Header.Get("Origin"))
++		return ""
++	}
++	return username
++}
++
++// usernameFromExtAuthHeaderAnyOrigin is only for the index page, so links from other sites still log in.
++func usernameFromExtAuthHeaderAnyOrigin(r *http.Request) string {
+ 	if conf.Server.ExtAuth.TrustedSources == "" {
+ 		return ""
+ 	}
+@@ -228,6 +241,15 @@ func UsernameFromExtAuthHeader(r *http.Request) string {
+ 	return username
+ }
+ 
++var crossOriginProtection = http.NewCrossOriginProtection()
++
++// isCrossOrigin checks the request as a POST, because Check passes safe methods and Subsonic writes are GETs.
++func isCrossOrigin(r *http.Request) bool {
++	post := *r
++	post.Method = http.MethodPost
++	return crossOriginProtection.Check(&post) != nil
++}
++
+ func InternalAuth(r *http.Request) string {
+ 	username, ok := request.InternalAuthFrom(r.Context())
+ 	if !ok {
+@@ -305,7 +327,7 @@ func JWTRefresher(next http.Handler) http.Handler {
+ func handleLoginFromHeaders(ds model.DataStore, r *http.Request) map[string]any {
+ 	username := UsernameFromConfig(r)
+ 	if username == "" {
+-		username = UsernameFromExtAuthHeader(r)
++		username = usernameFromExtAuthHeaderAnyOrigin(r)
+ 		if username == "" {
+ 			return nil
+ 		}
+diff --git a/server/auth_test.go b/server/auth_test.go
+index 935f4da2..f64a783d 100644
+--- a/server/auth_test.go
++++ b/server/auth_test.go
+@@ -13,6 +13,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/navidrome/navidrome/conf"
++	"github.com/navidrome/navidrome/conf/configtest"
+ 	"github.com/navidrome/navidrome/consts"
+ 	"github.com/navidrome/navidrome/core/auth"
+ 	"github.com/navidrome/navidrome/model"
+@@ -245,6 +246,72 @@ var _ = Describe("Auth", func() {
+ 		})
+ 	})
+ 
++	Describe("UsernameFromExtAuthHeader", func() {
++		var r *http.Request
++
++		BeforeEach(func() {
++			DeferCleanup(configtest.SetupConfig())
++			conf.Server.ExtAuth.TrustedSources = "192.168.0.0/16"
++			r = httptest.NewRequest(http.MethodGet, "/", nil)
++		})
++
++		It("ignores the user header from an untrusted source", func() {
++			r.Header.Set("Remote-User", "janedoe")
++			r = r.WithContext(request.WithReverseProxyIp(r.Context(), "8.8.8.8"))
++			Expect(UsernameFromExtAuthHeader(r)).To(BeEmpty())
++		})
++
++		DescribeTable("accepts the user header only when no other site started the request",
++			func(secFetchSite, origin, expected string) {
++				r.Header.Set("Remote-User", "janedoe")
++				r.Header.Set("Sec-Fetch-Site", secFetchSite)
++				r.Header.Set("Origin", origin)
++				r = r.WithContext(request.WithReverseProxyIp(r.Context(), "192.168.0.42"))
++				Expect(UsernameFromExtAuthHeader(r)).To(Equal(expected))
++			},
++			Entry("non-browser client", "", "", "janedoe"),
++			Entry("same-origin request", "same-origin", "", "janedoe"),
++			Entry("address bar or bookmark", "none", "", "janedoe"),
++			Entry("cross-site request", "cross-site", "", ""),
++			Entry("same-site request", "same-site", "", ""),
++			Entry("cross-site request with a matching Origin", "cross-site", "http://example.com", ""),
++			Entry("plain-HTTP same-origin request", "", "http://example.com", "janedoe"),
++			Entry("plain-HTTP cross-site request", "", "http://evil.example.net", ""),
++			Entry("opaque origin", "", "null", ""),
++		)
++	})
++
++	Describe("Authenticator with reverse-proxy authentication", func() {
++		var ds model.DataStore
++
++		BeforeEach(func() {
++			DeferCleanup(configtest.SetupConfig())
++			conf.Server.ExtAuth.TrustedSources = "192.168.0.0/16"
++			ds = &tests.MockDataStore{}
++			Expect(ds.User(GinkgoT().Context()).Put(&model.User{ID: "u1", UserName: "johndoe", NewPassword: "pw"})).To(Succeed())
++		})
++
++		serve := func(secFetchSite string) int {
++			r := httptest.NewRequest(http.MethodPost, "/api/user", nil)
++			r.Header.Set("Remote-User", "johndoe")
++			r.Header.Set("Sec-Fetch-Site", secFetchSite)
++			r = r.WithContext(request.WithReverseProxyIp(r.Context(), "192.168.0.42"))
++			w := httptest.NewRecorder()
++			Authenticator(ds)(http.HandlerFunc(
++				func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) },
++			)).ServeHTTP(w, r)
++			return w.Code
++		}
++
++		It("accepts the user header on a same-origin request", func() {
++			Expect(serve("same-origin")).To(Equal(http.StatusOK))
++		})
++
++		It("rejects a request that another site started", func() {
++			Expect(serve("cross-site")).To(Equal(http.StatusUnauthorized))
++		})
++	})
++
+ 	Describe("tokenFromHeader", func() {
+ 		It("returns the token when the Authorization header is set correctly", func() {
+ 			req := httptest.NewRequest("GET", "/", nil)
+@@ -369,5 +436,11 @@ var _ = Describe("Auth", func() {
+ 			Expect(err).To(BeNil())
+ 			Expect(u.IsAdmin).To(BeFalse())
+ 		})
++
++		It("logs in when a link on another site opened the page", func() {
++			req.Header.Set("Remote-User", "firstuser")
++			req.Header.Set("Sec-Fetch-Site", "cross-site")
++			Expect(handleLoginFromHeaders(ds, req)).ToNot(BeNil())
++		})
+ 	})
+ })
+diff --git a/server/subsonic/middlewares.go b/server/subsonic/middlewares.go
+index 9347ffe6..6762b694 100644
+--- a/server/subsonic/middlewares.go
++++ b/server/subsonic/middlewares.go
+@@ -58,7 +58,13 @@ func fromInternalOrProxyAuth(r *http.Request) (string, bool) {
+ 		return username, true
+ 	}
+ 
+-	return server.UsernameFromExtAuthHeader(r), false
++	username = server.UsernameFromExtAuthHeader(r)
++	// Any site can read a JSONP response, and plain-HTTP script loads carry no Origin to check.
++	if username != "" && req.Params(r).StringOr("f", "") == "jsonp" {
++		log.Warn(r.Context(), "Ignoring ExtAuth.UserHeader on a JSONP request", "username", username)
++		return "", false
++	}
++	return username, false
+ }
+ 
+ func checkRequiredParameters(next http.Handler) http.Handler {
+diff --git a/server/subsonic/middlewares_test.go b/server/subsonic/middlewares_test.go
+index ca64f102..95a6099f 100644
+--- a/server/subsonic/middlewares_test.go
++++ b/server/subsonic/middlewares_test.go
+@@ -282,6 +282,29 @@ var _ = Describe("Middlewares", func() {
+ 				Expect(w.Body.String()).To(ContainSubstring(`code="40"`))
+ 				Expect(next.called).To(BeFalse())
+ 			})
++
++			It("ignores the header on a request that another site started", func() {
++				r := newGetRequest("u=admin")
++				r.Header.Add("Remote-User", "admin")
++				r.Header.Add("Sec-Fetch-Site", "cross-site")
++				r = r.WithContext(request.WithReverseProxyIp(r.Context(), "192.168.1.1"))
++				cp := authenticate(ds)(next)
++				cp.ServeHTTP(w, r)
++
++				Expect(w.Body.String()).To(ContainSubstring(`code="40"`))
++				Expect(next.called).To(BeFalse())
++			})
++
++			It("ignores the header for JSONP responses", func() {
++				r := newGetRequest("u=admin", "f=jsonp", "callback=cb")
++				r.Header.Add("Remote-User", "admin")
++				r = r.WithContext(request.WithReverseProxyIp(r.Context(), "192.168.1.1"))
++				cp := authenticate(ds)(next)
++				cp.ServeHTTP(w, r)
++
++				Expect(w.Body.String()).To(ContainSubstring(`"code":40`))
++				Expect(next.called).To(BeFalse())
++			})
+ 		})
+ 
+ 		When("using internal authentication", func() {

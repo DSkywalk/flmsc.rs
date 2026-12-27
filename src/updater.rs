@@ -1,7 +1,4 @@
-//! Updates from a private GitHub repository, like the Android app.
-//!
-//! The repository and its read-only token are set when the app is built (`FLMUSIC_UPDATE_TOKEN`);
-//! without a token there are no updates.
+//! Updates from the releases of the public GitHub repository.
 
 use crate::api::client::new_agent;
 use crate::config;
@@ -18,9 +15,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const REPOSITORY: &str = match option_env!("FLMUSIC_UPDATE_REPO") {
     Some(repository) => repository,
-    None => "DSkywalk/flmsc-desktop",
+    None => "DSkywalk/flmsc.rs",
 };
-const TOKEN: Option<&str> = option_env!("FLMUSIC_UPDATE_TOKEN");
 const API: &str = match option_env!("FLMUSIC_UPDATE_API") {
     Some(address) => address,
     None => "https://api.github.com",
@@ -32,7 +28,7 @@ const CHECK_INTERVAL: i64 = 24 * 60 * 60;
 /// Codes of pkexec when the password dialog is closed or the password is wrong.
 const CANCELLED: [i32; 2] = [126, 127];
 
-/// One file of a release. `url` is the one of the API, the only valid one in private repositories.
+/// One file of a release. `url` is the one of the API.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Asset {
@@ -110,16 +106,16 @@ fn get_update(release: &Release, current: &str, arch: &str) -> Option<Update> {
     })
 }
 
-/// Whether this copy of the app can update itself.
-pub fn is_configured() -> bool {
-    TOKEN.is_some_and(|token| !token.is_empty()) && cfg!(target_os = "linux")
+/// Whether the app can update itself on this system.
+pub fn is_supported() -> bool {
+    cfg!(target_os = "linux")
 }
 
 /// Whether it's time to look for updates again.
 ///
 /// * `last` - Moment of the last search, in Unix seconds.
 pub fn is_due(last: i64, now: i64) -> bool {
-    is_configured() && !(0..CHECK_INTERVAL).contains(&(now - last))
+    is_supported() && !(0..CHECK_INTERVAL).contains(&(now - last))
 }
 
 /// Folder of the downloaded packages.
@@ -136,7 +132,7 @@ fn memory() -> PathBuf {
 pub fn known_update() -> Option<Update> {
     let content = fs::read(memory()).ok()?;
     let update: Update = serde_json::from_slice(&content).ok()?;
-    if is_configured() && is_newer(&update.version, VERSION) {
+    if is_supported() && is_newer(&update.version, VERSION) {
         return Some(update);
     }
     // The package is big and useless once it's installed; it may not exist.
@@ -149,7 +145,6 @@ fn request(url: &str, accept: &str) -> ureq::RequestBuilder<ureq::typestate::Wit
     new_agent()
         .get(url)
         .header("Accept", accept)
-        .header("Authorization", format!("Bearer {}", TOKEN.unwrap_or_default()))
         .header("X-GitHub-Api-Version", "2022-11-28")
         .header("User-Agent", "FL.music")
 }
@@ -185,7 +180,6 @@ pub fn download(
     let target = folder().join(format!("flmusic-{}.deb", update.version));
     let partial = target.with_extension("part");
 
-    // The address redirects to a storage; the token isn't sent there.
     let mut response = request(&update.asset.url, "application/octet-stream").call()?;
                 if !response.status().is_success() {
         return Err(format!("download failed: HTTP {}", response.status()).into());

@@ -3,6 +3,11 @@
 Lo nuevo de cada versión, la más reciente arriba. Las líneas de una versión se copian tal cual en su
 Release de GitHub, y son las que enseña la app al avisar de que hay una actualización.
 
+## 1.0.1
+
+- Se puede hacer clic en cualquier parte de un campo de texto para escribir, no solo en el centro.
+- En Windows y Mac, los ajustes explican que la app se actualiza a mano desde GitHub.
+
 ## 1.0.0
 
 - Primera versión de FL.music.

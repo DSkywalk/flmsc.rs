@@ -642,9 +642,7 @@ impl<'a> Input<'a> {
         // The whole field takes the keyboard, not only the line of text.
         // It must not stop the Tab key, so it can't be focused.
         let around = ui.interact(rect, self.id.with("around"), Sense::CLICK);
-        if around.on_hover_cursor(CursorIcon::Text).clicked() {
-            ui.memory_mut(|memory| memory.request_focus(self.id));
-        }
+        let is_clicked = around.on_hover_cursor(CursorIcon::Text).clicked();
         let inner = Rect::from_x_y_ranges(
             rect.left() + self.margins.0..=rect.right() - self.margins.1,
             rect.y_range(),
@@ -685,6 +683,10 @@ impl<'a> Input<'a> {
         // The parent has already taken the space of the whole field.
         let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(line).id_salt(self.id));
         let response = inside.put(line, edit);
+        // The line gives up the keyboard when the click is out of it, so this goes after it.
+        if is_clicked {
+            response.request_focus();
+        }
         let seen = self.id.with("seen");
         let pass = ui.ctx().cumulative_pass_nr();
         let last: Option<u64> = ui.data(|data| data.get_temp(seen));
@@ -785,5 +787,36 @@ mod tests {
     fn joins_only_what_there_is() {
         assert_eq!(joined(&["2001", "", "Mecano"]), "2001 · Mecano");
         assert_eq!(count(1, "canción", "canciones"), "1 canción");
+    }
+
+    /// Clicks on a point of a field and tells whether it takes the keyboard.
+    fn takes_keyboard(field: Rect, point: Pos2) -> bool {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut value = String::new();
+        let frames = [vec![], vec![egui::Event::PointerMoved(point)], vec![button(true)]];
+        for events in frames.into_iter().chain([vec![button(false)], vec![], vec![]]) {
+            let raw = egui::RawInput { events, ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| _ = input(&mut value, "field").show(ui, field));
+            // Nobody draws here, and the library complains if the textures are ignored.
+            output.textures_delta.clear();
+        }
+        ctx.memory(|memory| memory.has_focus(Id::unique("field")))
+    }
+
+    #[test]
+    fn the_whole_field_takes_the_keyboard() {
+        let field = Rect::from_min_size(pos2(20.0, 20.0), vec2(400.0, 50.0));
+        assert!(takes_keyboard(field, field.center()));
+        assert!(takes_keyboard(field, field.center_top() + vec2(0.0, 5.0)));
+        assert!(takes_keyboard(field, field.center_bottom() - vec2(0.0, 5.0)));
+        assert!(takes_keyboard(field, field.left_center() + vec2(4.0, 0.0)));
+        assert!(!takes_keyboard(field, field.center_bottom() + vec2(0.0, 20.0)));
     }
 }

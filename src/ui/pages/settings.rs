@@ -166,9 +166,11 @@ impl App {
     fn update_option(&mut self, ui: &mut Ui) {
         let rows = group(ui, 1);
         let available = self.updates.available.as_ref();
-        let description = available
-            .map(|update| format!("Hay una versión nueva: {}", update.version))
-            .unwrap_or_default();
+        let description = match available {
+            Some(update) => format!("Hay una versión nueva: {}", update.version),
+            None if updater::is_supported() => String::new(),
+            None => "En este sistema se actualiza a mano, desde GitHub".to_owned(),
+        };
         let has_update = available.is_some();
         let label = format!("Versión {}", updater::VERSION);
         let right = option(ui, rows[0], &label, &description, 200.0);

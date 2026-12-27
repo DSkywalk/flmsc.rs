@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=FL.music
+GenericName=Reproductor de música
+Comment=Reproductor de música de la familia Flanagan
+Exec=fl-music
+Icon=fl-music
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=música;canciones;Navidrome;
+StartupWMClass=fl-music
+StartupNotify=true

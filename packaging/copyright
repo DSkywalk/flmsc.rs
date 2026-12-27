@@ -1,0 +1,20 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: FL.music
+Source: https://github.com/DSkywalk/flmsc-desktop
+Comment: Written again in Rust from a version of Feishin
+ (https://github.com/jeffvli/feishin), and with its look.
+
+Files: *
+Copyright: Flanagan Music, and the authors of Feishin
+License: GPL-3
+ On Debian systems the full text is in /usr/share/common-licenses/GPL-3.
+
+Files: assets/Inter.ttf
+Copyright: The Inter Project Authors (https://github.com/rsms/inter)
+License: OFL-1.1
+ SIL Open Font License 1.1, https://openfontlicense.org
+
+Files: lame/*
+Copyright: The LAME Project (https://lame.sourceforge.io)
+License: LGPL-2
+ On Debian systems the full text is in /usr/share/common-licenses/LGPL-2.
